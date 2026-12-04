@@ -1,30 +1,64 @@
-//! M0 bar: current workspace, this output's workspaces, clock.
+//! The per-output bar: items laid out left/right of the window-button area, each a "pill".
 
 use crate::app::HyprView;
 use config::{Color, Config, Position};
-use ui::{Anchor, Canvas, Corners, Font, KeyboardMode, Layer, LayerSpec, OutputRef, Point, Rect, SurfaceId, TextEngine};
+use services::labels::Labels;
+use services::sys::SysStats;
+use std::rc::Rc;
+use ui::{
+    Anchor, Canvas, Corners, Font, KeyboardMode, Layer, LayerSpec, OutputRef, Pixmap, Point, Rect, SurfaceId,
+    TextEngine, TextLayout,
+};
 
+static LOGO_SVG: &[u8] = include_bytes!("../../../assets/shell42.svg");
+
+/// What a click on a bar region does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     FocusWorkspace(i64),
+    /// Opens the named popup (popups land in M2).
+    Popup(&'static str),
 }
 
 pub struct BarState {
     pub surface: SurfaceId,
     pub output: OutputRef,
-    /// Clickable regions from the last paint, in paint order.
-    pub hits: Vec<(Rect, Action)>,
+    /// Clickable regions from the last paint.
+    pub hits: Vec<Hit>,
     pub hovered: Option<usize>,
+    logo: Option<(u32, Rc<Pixmap>)>,
+}
+
+pub struct Hit {
+    pub rect: Rect,
+    pub action: Action,
+    /// Workspace this region belongs to (window buttons), for right-click/scroll.
+    pub workspace: Option<i64>,
 }
 
 impl BarState {
     pub fn new(surface: SurfaceId, output: OutputRef) -> Self {
-        Self { surface, output, hits: Vec::new(), hovered: None }
+        Self { surface, output, hits: Vec::new(), hovered: None, logo: None }
     }
 
     pub fn hit(&self, p: Point) -> Option<usize> {
-        self.hits.iter().position(|(r, _)| r.contains(p))
+        self.hits.iter().position(|h| h.rect.contains(p))
     }
+
+    fn logo(&mut self, px: u32) -> Option<Rc<Pixmap>> {
+        if self.logo.as_ref().is_none_or(|(s, _)| *s != px) {
+            self.logo = ui::icon::svg(LOGO_SVG, px).map(|p| (px, Rc::new(p)));
+        }
+        self.logo.as_ref().map(|(_, p)| p.clone())
+    }
+}
+
+/// Read-only view of everything the bar shows.
+pub struct Model<'a> {
+    pub cfg: &'a Config,
+    pub view: &'a HyprView,
+    pub sys: &'a SysStats,
+    pub labels: &'a Labels,
 }
 
 pub fn layer_spec(cfg: &Config) -> LayerSpec {
@@ -45,79 +79,288 @@ pub fn layer_spec(cfg: &Config) -> LayerSpec {
 
 const PAD_X: f32 = 12.0;
 const EDGE: f32 = 8.0;
+const BUTTON_GAP: f32 = 6.0;
 const HOVER: Color = Color::rgba(255, 255, 255, 26);
+const GRAPH_USAGE: Color = Color::rgba(0xE8, 0xED, 0xF2, 230);
+const GRAPH_FREQ: Color = Color::rgba(0xC2, 0xA5, 0x6D, 200);
 
-pub fn paint(bar: &mut BarState, cfg: &Config, view: &HyprView, text: &mut TextEngine, c: &mut Canvas) {
+enum Seg {
+    Text(Rc<TextLayout>, Color),
+    Graph { w: f32, series: Vec<(Vec<f32>, Color)> },
+    Image(Rc<Pixmap>, f32),
+}
+
+impl Seg {
+    fn width(&self) -> f32 {
+        match self {
+            Seg::Text(l, _) => l.width,
+            Seg::Graph { w, .. } => *w,
+            Seg::Image(_, s) => *s,
+        }
+    }
+}
+
+struct Pill {
+    segs: Vec<Seg>,
+    /// Fixed content width (from a template string) so numbers don't make the bar jitter.
+    min_content: f32,
+    pad: f32,
+    action: Action,
+}
+
+impl Pill {
+    fn new(action: Action) -> Self {
+        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action }
+    }
+
+    fn width(&self, ih: f32) -> f32 {
+        let content: f32 = self.segs.iter().map(Seg::width).sum();
+        (content.max(self.min_content) + 2.0 * self.pad).max(ih)
+    }
+}
+
+struct Painter<'a, 'c> {
+    c: &'a mut Canvas<'c>,
+    text: &'a mut TextEngine,
+    font: Font,
+    icon_font: Font,
+    ih: f32,
+    y: f32,
+}
+
+impl Painter<'_, '_> {
+    fn layout(&mut self, s: &str) -> Rc<TextLayout> {
+        let f = self.font.clone();
+        self.text.layout(s, &f)
+    }
+
+    fn icon(&mut self, s: &str) -> Rc<TextLayout> {
+        let f = self.icon_font.clone();
+        self.text.layout(s, &f)
+    }
+
+    fn text_seg(&mut self, s: &str, color: Color) -> Seg {
+        Seg::Text(self.layout(s), color)
+    }
+
+    /// Paints `p` at `x`; returns its rect.
+    fn pill(&mut self, p: &Pill, x: f32, bg: Color, radius: f32, hovered: bool) -> Rect {
+        let r = Rect::new(x, self.y, p.width(self.ih), self.ih);
+        self.c.fill_rrect(r, Corners::all(radius), bg);
+        if hovered {
+            self.c.fill_rrect(r, Corners::all(radius), HOVER);
+        }
+        let content: f32 = p.segs.iter().map(Seg::width).sum();
+        let mut cx = r.x + (r.w - content) / 2.0;
+        for s in &p.segs {
+            match s {
+                Seg::Text(l, col) => {
+                    self.c.text(self.text, l, cx, r.y + (self.ih - l.height) / 2.0, *col);
+                }
+                Seg::Graph { w, series } => {
+                    let g = Rect::new(cx, r.y + 6.0, *w, self.ih - 12.0);
+                    for (vals, col) in series {
+                        self.c.fill_graph(g, vals, *col);
+                    }
+                }
+                Seg::Image(pm, size) => {
+                    self.c.pixmap(pm, Rect::new(cx, r.y + (self.ih - size) / 2.0, *size, *size));
+                }
+            }
+            cx += s.width();
+        }
+        r
+    }
+}
+
+/// Splits the item list around the window-button area.
+fn split_items(items: &[String]) -> (Vec<&str>, bool, Vec<&str>) {
+    let windows_at = items.iter().position(|i| i == "windows");
+    let (left, right): (Vec<&str>, Vec<&str>) = match windows_at {
+        Some(i) => (items[..i].iter().map(String::as_str).collect(), items[i + 1..].iter().map(String::as_str).collect()),
+        None => {
+            // Without window buttons the spacer stays, so default-left items stay left.
+            let before = |k: &str| {
+                let d = config::DEFAULT_ITEMS;
+                let pos = d.iter().position(|x| *x == k);
+                let w = d.iter().position(|x| *x == "windows");
+                matches!((pos, w), (Some(p), Some(w)) if p < w)
+            };
+            items.iter().map(String::as_str).partition(|k| before(k))
+        }
+    };
+    let mut right = right;
+    right.retain(|k| *k != "settings");
+    right.push("settings");
+    (left, windows_at.is_some(), right)
+}
+
+pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canvas) {
     bar.hits.clear();
+    let cfg = m.cfg;
     let t = &cfg.theme;
     let (w, h) = c.size();
     let ih = cfg.bar.item_height as f32;
     let y = ((h - ih) / 2.0).round();
-    let font = Font::new(&cfg.general.font, cfg.general.font_size);
-    let radius = Corners::all(t.radius);
+    let scale = c.scale();
+    let logo = bar.logo(((ih - 8.0) * scale).round() as u32);
+    let mut p = Painter {
+        c,
+        text,
+        font: Font::new(&cfg.general.font, cfg.general.font_size),
+        icon_font: Font::new(&cfg.general.icon_font, cfg.general.font_size + 2.0),
+        ih,
+        y,
+    };
+    let monitor = m.view.monitors.iter().find(|mo| mo.name == bar.output.name);
+    let active_ws = monitor.map(|mo| mo.active_workspace.id);
 
-    let monitor = view.monitors.iter().find(|m| m.name == bar.output.name);
-    let active = monitor.map(|m| m.active_workspace.id);
+    let (left, has_windows, right) = split_items(&cfg.bar.items);
+    let spacing = cfg.bar.spacing as f32;
 
-    // Left: current workspace id, then this output's workspaces sorted by id.
+    let build = |p: &mut Painter, key: &str| -> Option<Pill> { item(p, key, m, active_ws, logo.clone()) };
+    let left_pills: Vec<Pill> = left.iter().filter_map(|k| build(&mut p, k)).collect();
+    let right_pills: Vec<Pill> = right.iter().filter_map(|k| build(&mut p, k)).collect();
+
     let mut x = EDGE;
-    if let Some(id) = active {
-        let l = text.layout(&id.to_string(), &font.clone().bold());
-        let r = Rect::new(x, y, (l.width + 2.0 * PAD_X).max(ih), ih);
-        c.fill_rrect(r, radius, t.bg);
-        c.text(text, &l, r.x + (r.w - l.width) / 2.0, r.y + (ih - l.height) / 2.0, t.blue);
-        x = r.right() + cfg.bar.spacing as f32;
+    for pill in &left_pills {
+        let i = bar.hits.len();
+        let r = p.pill(pill, x, t.bg, t.radius, bar.hovered == Some(i));
+        bar.hits.push(Hit { rect: r, action: pill.action.clone(), workspace: None });
+        x = r.right() + spacing;
+    }
+    let area_start = x;
+
+    let right_w: f32 = right_pills.iter().map(|q| q.width(ih)).sum::<f32>() + spacing * right_pills.len().saturating_sub(1) as f32;
+    let mut rx = w - EDGE - right_w;
+    let area_end = rx - spacing;
+    for pill in &right_pills {
+        let i = bar.hits.len();
+        let r = p.pill(pill, rx, t.bg, t.radius, bar.hovered == Some(i));
+        bar.hits.push(Hit { rect: r, action: pill.action.clone(), workspace: None });
+        rx = r.right() + spacing;
     }
 
-    let mut ws: Vec<_> = view
+    if has_windows && area_end > area_start {
+        window_buttons(bar, m, &mut p, Rect::new(area_start, y, area_end - area_start, ih), active_ws);
+    }
+}
+
+/// Builds one bar item, or `None` when it has nothing to show.
+fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Option<Rc<Pixmap>>) -> Option<Pill> {
+    let t = &m.cfg.theme;
+    let mut pill = Pill::new(Action::Popup("none"));
+    match key {
+        "app_menu" => {
+            pill.action = Action::Popup("app_menu");
+            pill.pad = 4.0;
+            pill.segs.push(Seg::Image(logo?, p.ih - 8.0));
+        }
+        "workspace" => {
+            pill.action = Action::Popup("app_list");
+            let f = p.font.clone().bold();
+            pill.segs.push(Seg::Text(p.text.layout(&active_ws?.to_string(), &f), t.blue));
+        }
+        "cpu" => {
+            pill.action = Action::Popup("cpu");
+            pill.pad = 6.0;
+            let pad = |q: &std::collections::VecDeque<f32>| {
+                let n = m.cfg.cpu.history.max(2);
+                let mut v = vec![0.0; n.saturating_sub(q.len())];
+                v.extend(q.iter().copied());
+                v
+            };
+            pill.segs.push(Seg::Graph {
+                w: m.cfg.cpu.graph_width as f32,
+                series: vec![(pad(&m.sys.freq_history), GRAPH_FREQ), (pad(&m.sys.cpu_history), GRAPH_USAGE)],
+            });
+        }
+        "temperature" => {
+            let c = m.sys.temp?;
+            pill.action = Action::Popup("temperature");
+            pill.min_content = p.layout("\u{f050f} 888°C").width;
+            let col = if c >= m.cfg.temperature.warn { t.yellow } else { t.fg };
+            pill.segs.push(p.text_seg(&format!("\u{f050f} {c:.0}°C"), col));
+        }
+        "clock" => {
+            pill.action = Action::Popup("calendar");
+            let now = chrono::Local::now().format(&m.cfg.clock.format).to_string();
+            pill.segs.push(p.text_seg(&now, t.fg));
+        }
+        "workspace_menu" => {
+            pill.action = Action::Popup("workspaces");
+            let n = m.view.workspaces.iter().filter(|w| w.id > 0).count();
+            pill.segs.push(p.text_seg(&format!("\u{f10ac}  {n}"), t.fg));
+        }
+        "displays" => {
+            pill.action = Action::Popup("displays");
+            let l = p.icon("\u{f0379}");
+            pill.segs.push(Seg::Text(l, t.fg));
+        }
+        "power" => {
+            pill.action = Action::Popup("power");
+            let l = p.icon("\u{23fb}");
+            pill.segs.push(Seg::Text(l, t.fg));
+        }
+        "settings" => {
+            pill.action = Action::Popup("settings");
+            let l = p.icon("\u{f0493}");
+            pill.segs.push(Seg::Text(l, t.fg));
+        }
+        // Service-backed items (tray, volume, network, battery, …) appear once their service lands.
+        _ => return None,
+    }
+    Some(pill)
+}
+
+/// Button widths for `n` buttons in `avail` px: `max` each when they fit, shrunk evenly down to
+/// `min`, then left at `min` (the caller clips).
+pub fn button_width(n: usize, avail: f32, max: f32, min: f32) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
+    let fit = (avail - BUTTON_GAP * (n - 1) as f32) / n as f32;
+    fit.clamp(min, max)
+}
+
+fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, active_ws: Option<i64>) {
+    let t = &m.cfg.theme;
+    let mut ws: Vec<_> = m
+        .view
         .workspaces
         .iter()
         .filter(|w| w.id > 0 && w.monitor == bar.output.name)
         .collect();
     ws.sort_by_key(|w| w.id);
+    let bw = button_width(ws.len(), area.w, m.cfg.bar.window_button.max_width as f32, m.cfg.bar.window_button.min_width as f32);
+    let mut x = area.x;
     for wsp in ws {
-        let label = match wsp.lastwindowtitle.split([' ', '\u{2013}', '\u{2014}']).find(|s| !s.is_empty()) {
-            Some(_) if wsp.windows > 0 => format!("{}  {}", wsp.id, leading_segment(&wsp.lastwindowtitle)),
-            _ => format!("{}  empty", wsp.id),
+        let first = m.view.clients.iter().find(|c| c.workspace.id == wsp.id && c.mapped);
+        let label = match first {
+            Some(c) => m.labels.display_for(&c.class, &c.title),
+            None => "empty".into(),
         };
-        let l = text.layout(&truncate(&label, 24), &font);
-        let r = Rect::new(x, y, l.width + 2.0 * PAD_X, ih);
-        if r.right() > w * 0.7 {
+        let active = Some(wsp.id) == active_ws;
+        let r = Rect::new(x, area.y, bw, area.h);
+        if r.x >= area.right() {
             break;
         }
-        c.fill_rrect(r, radius, t.bg);
-        if Some(wsp.id) == active {
-            c.stroke_rrect(r, radius, 2.0, t.accent);
-        }
+        let vis = Rect::new(r.x, r.y, r.w.min(area.right() - r.x), r.h);
         let i = bar.hits.len();
-        if bar.hovered == Some(i) {
-            c.fill_rrect(r, radius, HOVER);
+        p.c.fill_rrect(vis, Corners::all(t.radius), t.bg);
+        if active {
+            p.c.stroke_rrect(vis, Corners::all(t.radius), 2.0, t.accent);
         }
-        c.text(text, &l, r.x + PAD_X, r.y + (ih - l.height) / 2.0, t.fg);
-        bar.hits.push((r, Action::FocusWorkspace(wsp.id)));
-        x = r.right() + cfg.bar.spacing as f32;
-    }
-
-    // Right: clock.
-    let now = chrono::Local::now().format(&cfg.clock.format).to_string();
-    let l = text.layout(&now, &font);
-    let r = Rect::new(w - EDGE - l.width - 2.0 * PAD_X, y, l.width + 2.0 * PAD_X, ih);
-    c.fill_rrect(r, radius, t.bg);
-    c.text(text, &l, r.x + PAD_X, r.y + (ih - l.height) / 2.0, t.fg);
-}
-
-/// Title up to the first " – " / " — " (e.g. the IDEA project name).
-fn leading_segment(title: &str) -> &str {
-    title.split(" \u{2013} ").next().and_then(|s| s.split(" \u{2014} ").next()).unwrap_or(title).trim()
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max - 1).collect();
-        out.push('\u{2026}');
-        out
+        if bar.hovered == Some(i) {
+            p.c.fill_rrect(vis, Corners::all(t.radius), HOVER);
+        }
+        let l = p.layout(&label);
+        let inner = vis.inset(PAD_X.min(vis.w / 4.0), 0.0);
+        let tx = if l.width <= inner.w { inner.x + (inner.w - l.width) / 2.0 } else { inner.x };
+        let col = if first.is_some() { t.fg } else { t.fg_muted };
+        p.c.text_clipped(p.text, &l, tx, r.y + (r.h - l.height) / 2.0, col, inner);
+        bar.hits.push(Hit { rect: vis, action: Action::FocusWorkspace(wsp.id), workspace: Some(wsp.id) });
+        x += bw + BUTTON_GAP;
     }
 }
 
@@ -126,11 +369,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn segments() {
-        assert_eq!(leading_segment("smartfacts – file.yaml"), "smartfacts");
-        assert_eq!(leading_segment("a — b"), "a");
-        assert_eq!(leading_segment("plain"), "plain");
-        assert_eq!(truncate("abcdef", 4), "abc\u{2026}");
-        assert_eq!(truncate("abc", 4), "abc");
+    fn widths() {
+        assert_eq!(button_width(0, 100.0, 204.0, 48.0), 0.0);
+        assert_eq!(button_width(2, 1000.0, 204.0, 48.0), 204.0);
+        assert_eq!(button_width(4, 418.0, 204.0, 48.0), 100.0);
+        assert_eq!(button_width(10, 100.0, 204.0, 48.0), 48.0);
+    }
+
+    #[test]
+    fn split() {
+        let items: Vec<String> = ["app_menu", "windows", "clock"].iter().map(|s| (*s).into()).collect();
+        let (l, w, r) = split_items(&items);
+        assert_eq!((l, w, r), (vec!["app_menu"], true, vec!["clock", "settings"]));
+        let items: Vec<String> = ["clock", "app_menu", "settings"].iter().map(|s| (*s).into()).collect();
+        let (l, w, r) = split_items(&items);
+        assert_eq!((l, w, r), (vec!["app_menu"], false, vec!["clock", "settings"]));
     }
 }

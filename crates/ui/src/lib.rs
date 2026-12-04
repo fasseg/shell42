@@ -7,6 +7,7 @@
 mod canvas;
 mod geom;
 mod hyprland;
+pub mod icon;
 mod shell;
 mod text;
 

@@ -27,6 +27,42 @@ pub struct Config {
     pub theme: Theme,
     pub bar: Bar,
     pub clock: Clock,
+    pub cpu: Cpu,
+    pub temperature: Temperature,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cpu {
+    /// Samples kept for the bar graph.
+    pub history: usize,
+    /// CPU/memory/frequency poll interval.
+    pub fast_ms: u64,
+    /// Temperature/throughput poll interval.
+    pub slow_ms: u64,
+    /// Graph width in the bar.
+    pub graph_width: u32,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self { history: 60, fast_ms: 1000, slow_ms: 5000, graph_width: 124 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Temperature {
+    /// hwmon sensor label, or "auto" (first core/tctl/tdie/package sensor).
+    pub sensor: String,
+    pub warn: f32,
+    pub crit: f32,
+}
+
+impl Default for Temperature {
+    fn default() -> Self {
+        Self { sensor: "auto".into(), warn: 80.0, crit: 90.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

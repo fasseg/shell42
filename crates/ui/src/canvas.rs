@@ -1,7 +1,7 @@
 use crate::geom::Rect;
 use crate::text::{TextEngine, TextLayout};
 use config::Color;
-use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Transform};
+use tiny_skia::{FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Transform};
 
 /// Per-corner radii: top-left, top-right, bottom-right, bottom-left.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -65,7 +65,7 @@ impl<'a> Canvas<'a> {
 
     /// Filled area under a polyline of `values` in 0..=1, spread across `r`.
     pub fn fill_graph(&mut self, r: Rect, values: &[f32], c: Color) {
-        if values.len() < 2 {
+        if values.len() < 2 || values.iter().all(|v| *v <= 0.0) {
             return;
         }
         let step = r.w / (values.len() - 1) as f32;
@@ -81,12 +81,29 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws `pm` (physical pixels) into the logical rect `r`, resampling if sizes differ.
+    pub fn pixmap(&mut self, pm: &Pixmap, r: Rect) {
+        let (sx, sy) = (r.w * self.scale / pm.width() as f32, r.h * self.scale / pm.height() as f32);
+        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+        let t = Transform::from_row(sx, 0.0, 0.0, sy, r.x * self.scale, r.y * self.scale);
+        self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, t, None);
+    }
+
     /// Draws a laid-out text block with its top-left at (`x`, `y`).
     pub fn text(&mut self, engine: &mut TextEngine, layout: &TextLayout, x: f32, y: f32, c: Color) {
+        let full = Rect::new(0.0, 0.0, f32::MAX / 4.0, f32::MAX / 4.0);
+        self.text_clipped(engine, layout, x, y, c, full);
+    }
+
+    /// Like `text`, but only pixels inside the logical rect `clip` are drawn.
+    pub fn text_clipped(&mut self, engine: &mut TextEngine, layout: &TextLayout, x: f32, y: f32, c: Color, clip: Rect) {
         let (w, h) = (self.pm.width() as i32, self.pm.height() as i32);
+        let s = self.scale;
+        let (cx0, cy0) = ((clip.x * s).floor() as i32, (clip.y * s).floor() as i32);
+        let (cx1, cy1) = ((clip.right() * s).ceil().min(w as f32) as i32, (clip.bottom() * s).ceil().min(h as f32) as i32);
         let data = self.pm.data_mut();
-        engine.rasterize(layout, x * self.scale, y * self.scale, self.scale, |px, py, alpha, rgba| {
-            if px < 0 || py < 0 || px >= w || py >= h {
+        engine.rasterize(layout, x * s, y * s, s, |px, py, alpha, rgba| {
+            if px < cx0.max(0) || py < cy0.max(0) || px >= cx1 || py >= cy1 {
                 return;
             }
             let (sr, sg, sb, sa) = match rgba {

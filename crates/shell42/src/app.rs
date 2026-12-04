@@ -1,7 +1,9 @@
 use crate::bar::{self, Action, BarState};
 use crate::control;
 use config::Config;
-use hypr::{Event as HyprEvent, Hypr, Monitor, Workspace};
+use hypr::{Client, Event as HyprEvent, Hypr, Monitor, Workspace};
+use services::labels::Labels;
+use services::sys::{Sampler, SysStats};
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -22,6 +24,7 @@ pub enum Msg {
 pub struct HyprView {
     pub monitors: Vec<Monitor>,
     pub workspaces: Vec<Workspace>,
+    pub clients: Vec<Client>,
 }
 
 pub struct ShellApp {
@@ -30,6 +33,9 @@ pub struct ShellApp {
     pub view: HyprView,
     bars: Vec<BarState>,
     resync_pending: bool,
+    sys: SysStats,
+    sampler: Sampler,
+    labels: Labels,
     /// Capture token -> (destination PNG, control reply).
     captures: Vec<(u64, String, std::sync::mpsc::Sender<String>)>,
     _watcher: Option<config::Watcher>,
@@ -37,20 +43,40 @@ pub struct ShellApp {
 
 impl ShellApp {
     pub fn new(cfg: Config, hypr: Hypr) -> Self {
-        Self { cfg, hypr, view: HyprView::default(), bars: Vec::new(), resync_pending: false, captures: Vec::new(), _watcher: None }
+        let mut sampler = Sampler::new(cfg.cpu.history);
+        sampler.sensor = Some(cfg.temperature.sensor.clone());
+        let mut sys = SysStats::default();
+        sampler.init(&mut sys);
+        Self {
+            hypr,
+            view: HyprView::default(),
+            bars: Vec::new(),
+            resync_pending: false,
+            sys,
+            sampler,
+            labels: Labels::load(&config::config_dir()),
+            captures: Vec::new(),
+            _watcher: None,
+            cfg,
+        }
     }
 
     fn resync(&mut self, ctx: &mut Ctx<Self>) {
         self.resync_pending = false;
-        match (self.hypr.monitors(), self.hypr.workspaces()) {
-            (Ok(m), Ok(w)) => {
+        match (self.hypr.monitors(), self.hypr.workspaces(), self.hypr.clients()) {
+            (Ok(m), Ok(w), Ok(c)) => {
                 self.view.monitors = m;
                 self.view.workspaces = w;
-                for b in &self.bars {
-                    ctx.redraw(b.surface);
-                }
+                self.view.clients = c;
+                self.redraw_bars(ctx);
             }
-            (Err(e), _) | (_, Err(e)) => log::warn!("hyprland query: {e}"),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => log::warn!("hyprland query: {e}"),
+        }
+    }
+
+    fn redraw_bars(&self, ctx: &mut Ctx<Self>) {
+        for b in &self.bars {
+            ctx.redraw(b.surface);
         }
     }
 
@@ -117,6 +143,7 @@ impl ShellApp {
                 let geometry_changed = cfg.bar.position != self.cfg.bar.position
                     || cfg.bar.height != self.cfg.bar.height
                     || cfg.bar.outputs != self.cfg.bar.outputs;
+                self.sampler.sensor = Some(cfg.temperature.sensor.clone());
                 self.cfg = cfg;
                 if geometry_changed {
                     let outputs: Vec<OutputRef> = self.bars.drain(..).map(|b| {
@@ -182,9 +209,35 @@ impl ShellApp {
         });
     }
 
+    fn start_sys(&self, ctx: &mut Ctx<Self>) {
+        let fast = Duration::from_millis(self.cfg.cpu.fast_ms.max(250));
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(fast), |_, _, shell| {
+            let app = &mut shell.app;
+            app.sampler.fast(&mut app.sys);
+            if app.cfg.bar.items.iter().any(|i| i == "cpu") {
+                app.redraw_bars(&mut shell.ctx);
+            }
+            TimeoutAction::ToDuration(Duration::from_millis(app.cfg.cpu.fast_ms.max(250)))
+        });
+        let slow = Duration::from_millis(self.cfg.cpu.slow_ms.max(1000));
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(slow), |_, _, shell| {
+            let app = &mut shell.app;
+            let before = app.sys.temp.map(|t| t.round());
+            app.sampler.slow(&mut app.sys);
+            if app.sys.temp.map(|t| t.round()) != before {
+                app.redraw_bars(&mut shell.ctx);
+            }
+            TimeoutAction::ToDuration(Duration::from_millis(app.cfg.cpu.slow_ms.max(1000)))
+        });
+    }
+
     fn act(&mut self, action: &Action) {
         let res = match action {
             Action::FocusWorkspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
+            Action::Popup(name) => {
+                log::info!("popup {name}: not implemented yet (M2)");
+                Ok(())
+            }
         };
         if let Err(e) = res {
             log::warn!("{action:?}: {e}");
@@ -235,6 +288,7 @@ impl App for ShellApp {
         });
         self.start_hypr_events(tx.clone());
         self.start_clock(ctx);
+        self.start_sys(ctx);
 
         let ctl = tx.clone();
         if let Err(e) = control::serve(move |req| {
@@ -266,7 +320,8 @@ impl App for ShellApp {
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
         if let Some(b) = self.bars.iter_mut().find(|b| b.surface == id) {
-            bar::paint(b, &self.cfg, &self.view, text, canvas);
+            let model = bar::Model { cfg: &self.cfg, view: &self.view, sys: &self.sys, labels: &self.labels };
+            bar::paint(b, &model, text, canvas);
         }
     }
 
@@ -280,11 +335,23 @@ impl App for ShellApp {
             b.hovered = hovered;
             ctx.redraw(b.surface);
         }
-        if let PointerKind::Press(ui::button::LEFT) = ev.kind
-            && let Some(i) = hovered
-        {
-            let action = b.hits[i].1.clone();
-            self.act(&action);
+        match ev.kind {
+            PointerKind::Press(ui::button::LEFT) => {
+                if let Some(i) = hovered {
+                    let action = b.hits[i].action.clone();
+                    self.act(&action);
+                }
+            }
+            // Scrolling over the window buttons walks this monitor's workspaces.
+            PointerKind::Scroll { dy, .. } if dy.abs() >= 0.5 => {
+                if hovered.is_some_and(|i| b.hits[i].workspace.is_some()) {
+                    let dir = if dy > 0.0 { "m+1" } else { "m-1" };
+                    if let Err(e) = self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = \"{dir}\" }})")) {
+                        log::warn!("scroll: {e}");
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
