@@ -60,6 +60,14 @@ pub struct Hit {
     pub workspace: Option<i64>,
     /// Scrolling here changes this device's volume.
     pub audio: Option<AudioTarget>,
+    /// Hover tooltip.
+    pub tooltip: Option<Tip>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tip {
+    Volume,
+    Clock,
 }
 
 impl BarState {
@@ -152,12 +160,13 @@ struct Pill {
     seg_actions: Vec<(Action, Option<Action>, Option<Action>)>,
     /// Scroll targets, parallel to `seg_actions`.
     seg_audio: Vec<Option<AudioTarget>>,
+    tooltip: Option<Tip>,
     gap: f32,
 }
 
 impl Pill {
     fn new(action: Action) -> Self {
-        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), seg_audio: Vec::new(), gap: 0.0 }
+        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), seg_audio: Vec::new(), tooltip: None, gap: 0.0 }
     }
 
     fn content(&self) -> f32 {
@@ -342,7 +351,7 @@ fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::T
     };
     let (r, mut segs) = p.pill(pill, x, bg, corners, hovered);
     if pill.seg_actions.is_empty() {
-        bar.hits.push(Hit { rect: r, pill: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None });
+        bar.hits.push(Hit { rect: r, pill: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None, tooltip: pill.tooltip });
     } else {
         // Outer segments own the pill's padding, so the whole pill is clickable.
         if let Some(f) = segs.first_mut() {
@@ -354,7 +363,7 @@ fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::T
         }
         for (i, (sr, (l, rt, mid))) in segs.into_iter().zip(&pill.seg_actions).enumerate() {
             let audio = pill.seg_audio.get(i).copied().flatten();
-            bar.hits.push(Hit { rect: sr, pill: r, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio });
+            bar.hits.push(Hit { rect: sr, pill: r, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio, tooltip: pill.tooltip });
         }
     }
     r
@@ -463,6 +472,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             }
         }
         "volume" => {
+            pill.tooltip = Some(Tip::Volume);
             let a = m.audio;
             if !a.available {
                 return None;
@@ -548,6 +558,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             }
         }
         "clock" => {
+            pill.tooltip = Some(Tip::Clock);
             pill.action = Action::Popup(Kind::Calendar);
             let now = chrono::Local::now().format(&m.cfg.clock.format).to_string();
             pill.segs.push(p.text_seg(&now, t.fg));
@@ -642,6 +653,7 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
             middle: None,
             workspace: Some(wsp.id),
             audio: None,
+            tooltip: None,
         });
         x += bw + BUTTON_GAP;
     }

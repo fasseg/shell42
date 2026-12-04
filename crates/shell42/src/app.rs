@@ -79,6 +79,7 @@ pub struct ShellApp {
     _watcher: Option<config::Watcher>,
     popup: Option<popup::Open>,
     popup_gen: u64,
+    tooltip: Option<crate::tooltip::Tooltip>,
 }
 
 impl ShellApp {
@@ -109,6 +110,7 @@ impl ShellApp {
             _watcher: None,
             popup: None,
             popup_gen: 0,
+            tooltip: None,
             cfg,
         }
     }
@@ -406,7 +408,71 @@ impl ShellApp {
         }
     }
 
+    fn hide_tooltip(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(t) = self.tooltip.take()
+            && let Some(s) = t.surface
+        {
+            ctx.destroy(s);
+        }
+    }
+
+    /// Tracks the hovered pill; shows its tooltip after a delay.
+    fn hover_tooltip(&mut self, ctx: &mut Ctx<Self>, bar: SurfaceId, hit: Option<(bar::Tip, Rect)>) {
+        let same = match (&self.tooltip, hit) {
+            (Some(t), Some((tip, r))) => t.bar == bar && t.tip == tip && t.anchor == r,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.hide_tooltip(ctx);
+        let Some((tip, anchor)) = hit else { return };
+        if self.popup.is_some() {
+            return;
+        }
+        self.popup_gen += 1;
+        let serial = self.popup_gen;
+        self.tooltip = Some(crate::tooltip::Tooltip { bar, anchor, tip, serial, surface: None });
+        let delay = Timer::from_duration(Duration::from_millis(crate::tooltip::DELAY_MS));
+        let _ = ctx.loop_handle().insert_source(delay, move |_, _, shell| {
+            shell.app.show_tooltip(&mut shell.ctx, serial);
+            TimeoutAction::Drop
+        });
+    }
+
+    fn show_tooltip(&mut self, ctx: &mut Ctx<Self>, serial: u64) {
+        if self.popup.is_some() {
+            return;
+        }
+        let Some(t) = self.tooltip.as_ref().filter(|t| t.serial == serial && t.surface.is_none()) else { return };
+        let (bar_s, anchor, tip) = (t.bar, t.anchor, t.tip);
+        let Some(b) = self.bars.iter().find(|b| b.surface == bar_s) else { return };
+        let output = b.output.clone();
+        let Some(((bw, _), _)) = ctx.geometry(bar_s) else { return };
+        let m = model!(self, None);
+        let (w, h) = crate::tooltip::size(tip, &m, &mut ctx.text);
+        let x = popup::place_x(anchor, w, bw as f32);
+        let s = ctx.create_layer(&output, &crate::tooltip::spec(&self.cfg, x, w, h));
+        if let Some(t) = self.tooltip.as_mut() {
+            t.surface = Some(s);
+        }
+        if tip == bar::Tip::Clock {
+            let tick = Timer::from_duration(Duration::from_secs(1));
+            let _ = ctx.loop_handle().insert_source(tick, move |_, _, shell| match shell.app.tooltip.as_ref().filter(|t| t.serial == serial) {
+                Some(t) => {
+                    if let Some(s) = t.surface {
+                        shell.ctx.redraw(s);
+                    }
+                    TimeoutAction::ToDuration(Duration::from_secs(1))
+                }
+                None => TimeoutAction::Drop,
+            });
+        }
+    }
+
     fn open_popup(&mut self, ctx: &mut Ctx<Self>, bar: usize, kind: Kind, anchor: Rect) {
+        self.hide_tooltip(ctx);
         self.destroy_popup(ctx);
         let Some(b) = self.bars.get(bar) else { return };
         let (output, surface) = (b.output.clone(), b.surface);
@@ -861,6 +927,11 @@ impl App for ShellApp {
             popup::paint(o, &self.cfg, text, canvas);
             return;
         }
+        if let Some(tip) = self.tooltip.as_ref().filter(|t| t.surface == Some(id)).map(|t| t.tip) {
+            let m = model!(self, None);
+            crate::tooltip::paint(tip, &m, text, canvas);
+            return;
+        }
         if let Some(o) = self.popup.as_ref().filter(|o| o.shield == id) {
             if popup::is_dialog(&o.kind) {
                 canvas.clear(ui::Color::rgba(0, 0, 0, 128));
@@ -894,6 +965,13 @@ impl App for ShellApp {
             b.hovered = hovered;
             ctx.redraw(b.surface);
         }
+        let tip = match ev.kind {
+            PointerKind::Press(_) => None,
+            _ => hovered.and_then(|i| b.hits[i].tooltip.map(|t| (t, b.hits[i].pill))),
+        };
+        let bar_surface = b.surface;
+        self.hover_tooltip(ctx, bar_surface, tip);
+        let b = &mut self.bars[bi];
         match ev.kind {
             PointerKind::Press(button) => {
                 let Some(hit) = hovered.map(|i| &b.hits[i]) else { return };
