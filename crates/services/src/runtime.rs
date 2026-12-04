@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{claude, network, power, smetrics};
+use crate::{claude, network, power, smetrics, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,7 @@ pub enum Update {
     Network(network::NetState),
     Claude(claude::Usage),
     Smetrics(smetrics::Smetrics),
+    Tray(Vec<tray::Item>),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -22,6 +23,7 @@ pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
 /// process).
 pub struct Services {
     rt: tokio::runtime::Handle,
+    tray: tokio::sync::mpsc::UnboundedSender<tray::TrayCmd>,
 }
 
 impl Services {
@@ -32,6 +34,8 @@ impl Services {
         };
         let claude_on = cfg.claude.enabled && cfg.bar.items.iter().any(|i| i == "claude");
         let smetrics_on = cfg.bar.items.iter().any(|i| i == "smetrics");
+        let tray_on = cfg.bar.items.iter().any(|i| i == "tray");
+        let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
         let sink: Sink = Arc::new(sink);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -43,6 +47,9 @@ impl Services {
             rt.block_on(async move {
                 tokio::spawn(supervise("upower", sink.clone(), power::run));
                 tokio::spawn(supervise("networkmanager", sink.clone(), network::run));
+                if tray_on {
+                    tokio::spawn(tray::run(sink.clone(), tray_rx));
+                }
                 if smetrics_on {
                     tokio::spawn(smetrics::run(sink.clone()));
                 }
@@ -52,7 +59,11 @@ impl Services {
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle })
+        Ok(Self { rt: handle, tray: tray_tx })
+    }
+
+    pub fn tray(&self, cmd: tray::TrayCmd) {
+        let _ = self.tray.send(cmd);
     }
 
     pub fn runtime(&self) -> &tokio::runtime::Handle {

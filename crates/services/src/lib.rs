@@ -7,5 +7,6 @@ pub mod power;
 pub mod runtime;
 pub mod smetrics;
 pub mod sys;
+pub mod tray;
 
 pub use runtime::{Services, Update};

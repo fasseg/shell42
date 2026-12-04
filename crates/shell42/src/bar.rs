@@ -20,7 +20,20 @@ pub enum Action {
     FocusWorkspace(i64),
     /// Opens the named popup (popups land in M2).
     Popup(&'static str),
+    /// Context menu for a workspace's first window (M2).
+    WindowMenu(i64),
+    Tray { address: String, click: TrayClick },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClick {
+    Activate,
+    Secondary,
+    Menu,
+}
+
+/// Icon cache shared by all bars: key = (icon source signature, physical px).
+pub type IconCache = std::cell::RefCell<std::collections::HashMap<(u64, u32), Option<Rc<Pixmap>>>>;
 
 pub struct BarState {
     pub surface: SurfaceId,
@@ -34,6 +47,8 @@ pub struct BarState {
 pub struct Hit {
     pub rect: Rect,
     pub action: Action,
+    pub right: Option<Action>,
+    pub middle: Option<Action>,
     /// Workspace this region belongs to (window buttons), for right-click/scroll.
     pub workspace: Option<i64>,
 }
@@ -65,6 +80,9 @@ pub struct Model<'a> {
     pub net: &'a NetState,
     pub claude: &'a services::claude::Usage,
     pub smetrics: &'a services::smetrics::Smetrics,
+    pub tray: &'a [services::tray::Item],
+    pub icons: &'a IconCache,
+    pub icon_theme: Option<&'a str>,
 }
 
 pub fn layer_spec(cfg: &Config) -> LayerSpec {
@@ -115,15 +133,23 @@ struct Pill {
     min_content: f32,
     pad: f32,
     action: Action,
+    right: Option<Action>,
+    /// Per-segment hits (tray icons): (left, right, middle) for each segment.
+    seg_actions: Vec<(Action, Option<Action>, Option<Action>)>,
+    gap: f32,
 }
 
 impl Pill {
     fn new(action: Action) -> Self {
-        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action }
+        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), gap: 0.0 }
+    }
+
+    fn content(&self) -> f32 {
+        self.segs.iter().map(Seg::width).sum::<f32>() + self.gap * self.segs.len().saturating_sub(1) as f32
     }
 
     fn width(&self, ih: f32) -> f32 {
-        let content: f32 = self.segs.iter().map(Seg::width).sum();
+        let content = self.content();
         (content.max(self.min_content) + 2.0 * self.pad).max(ih)
     }
 }
@@ -152,16 +178,17 @@ impl Painter<'_, '_> {
         Seg::Text(self.layout(s), color)
     }
 
-    /// Paints `p` at `x`; returns its rect.
-    fn pill(&mut self, p: &Pill, x: f32, bg: Color, radius: f32, hovered: bool) -> Rect {
+    /// Paints `p` at `x`; returns its rect and each segment's rect.
+    fn pill(&mut self, p: &Pill, x: f32, bg: Color, radius: f32, hovered: bool) -> (Rect, Vec<Rect>) {
         let r = Rect::new(x, self.y, p.width(self.ih), self.ih);
         self.c.fill_rrect(r, Corners::all(radius), bg);
         if hovered {
             self.c.fill_rrect(r, Corners::all(radius), HOVER);
         }
-        let content: f32 = p.segs.iter().map(Seg::width).sum();
-        let mut cx = r.x + (r.w - content) / 2.0;
+        let mut cx = r.x + (r.w - p.content()) / 2.0;
+        let mut seg_rects = Vec::with_capacity(p.segs.len());
         for s in &p.segs {
+            seg_rects.push(Rect::new(cx - p.gap / 2.0, r.y, s.width() + p.gap, r.h));
             match s {
                 Seg::Text(l, col) => {
                     self.c.text(self.text, l, cx, r.y + (self.ih - l.height) / 2.0, *col);
@@ -179,9 +206,9 @@ impl Painter<'_, '_> {
                     self.c.text(self.text, l, cx - l.width * 0.6, r.bottom() - l.height - 2.0, *col);
                 }
             }
-            cx += s.width();
+            cx += s.width() + p.gap;
         }
-        r
+        (r, seg_rects)
     }
 }
 
@@ -236,9 +263,7 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
 
     let mut x = EDGE;
     for pill in &left_pills {
-        let i = bar.hits.len();
-        let r = p.pill(pill, x, t.bg, t.radius, bar.hovered == Some(i));
-        bar.hits.push(Hit { rect: r, action: pill.action.clone(), workspace: None });
+        let r = place(bar, &mut p, pill, x, t);
         x = r.right() + spacing;
     }
     let area_start = x;
@@ -247,15 +272,56 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
     let mut rx = w - EDGE - right_w;
     let area_end = rx - spacing;
     for pill in &right_pills {
-        let i = bar.hits.len();
-        let r = p.pill(pill, rx, t.bg, t.radius, bar.hovered == Some(i));
-        bar.hits.push(Hit { rect: r, action: pill.action.clone(), workspace: None });
+        let r = place(bar, &mut p, pill, rx, t);
         rx = r.right() + spacing;
     }
 
     if has_windows && area_end > area_start {
         window_buttons(bar, m, &mut p, Rect::new(area_start, y, area_end - area_start, ih), active_ws);
     }
+}
+
+/// Paints a pill and records its hit regions. Hover is tracked per hit, so a pill with
+/// per-segment hits only highlights as a whole when it has a single hit.
+fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::Theme) -> Rect {
+    let first = bar.hits.len();
+    let hovered = match pill.seg_actions.is_empty() {
+        true => bar.hovered == Some(first),
+        false => bar.hovered.is_some_and(|h| h >= first && h < first + pill.seg_actions.len()),
+    };
+    let (r, segs) = p.pill(pill, x, t.bg, t.radius, hovered);
+    if pill.seg_actions.is_empty() {
+        bar.hits.push(Hit { rect: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None });
+    } else {
+        for (sr, (l, rt, mid)) in segs.into_iter().zip(&pill.seg_actions) {
+            bar.hits.push(Hit { rect: sr, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None });
+        }
+    }
+    r
+}
+
+/// Tray icon for `it` at `px` physical pixels, cached across bars and repaints.
+fn tray_icon(m: &Model, it: &services::tray::Item, px: u32) -> Option<Rc<Pixmap>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match (&it.icon_name, &it.icon_pixmap) {
+        (Some(n), _) => (n, &it.icon_theme_path).hash(&mut h),
+        (None, Some(pm)) => pm.argb.hash(&mut h),
+        (None, None) => return None,
+    }
+    let key = (h.finish(), px);
+    if let Some(v) = m.icons.borrow().get(&key) {
+        return v.clone();
+    }
+    let from_name = it.icon_name.as_deref().and_then(|n| {
+        let dir = it.icon_theme_path.as_deref().map(std::path::Path::new);
+        ui::icon::lookup(n, px as u16, m.icon_theme, dir).and_then(|p| ui::icon::load(&p, px))
+    });
+    let pm = from_name
+        .or_else(|| it.icon_pixmap.as_ref().and_then(|p| ui::icon::from_argb_be(p.width, p.height, &p.argb, px)))
+        .map(Rc::new);
+    m.icons.borrow_mut().insert(key, pm.clone());
+    pm
 }
 
 /// Builds one bar item, or `None` when it has nothing to show.
@@ -267,6 +333,22 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             pill.action = Action::Popup("app_menu");
             pill.pad = 4.0;
             pill.segs.push(Seg::Image(logo?, p.ih - 8.0));
+        }
+        "tray" => {
+            let size = 18.0;
+            let px = (size * p.c.scale()).round() as u32;
+            pill.gap = 8.0;
+            pill.pad = 10.0;
+            for it in m.tray.iter().filter(|i| !i.passive) {
+                let Some(icon) = tray_icon(m, it, px) else { continue };
+                pill.segs.push(Seg::Image(icon, size));
+                let tray = |click| Action::Tray { address: it.address.clone(), click };
+                let left = if it.item_is_menu { tray(TrayClick::Menu) } else { tray(TrayClick::Activate) };
+                pill.seg_actions.push((left, Some(tray(TrayClick::Menu)), Some(tray(TrayClick::Secondary))));
+            }
+            if pill.segs.is_empty() {
+                return None;
+            }
         }
         "workspace" => {
             pill.action = Action::Popup("app_list");
@@ -448,7 +530,13 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
         let tx = if l.width <= inner.w { inner.x + (inner.w - l.width) / 2.0 } else { inner.x };
         let col = if first.is_some() { t.fg } else { t.fg_muted };
         p.c.text_clipped(p.text, &l, tx, r.y + (r.h - l.height) / 2.0, col, inner);
-        bar.hits.push(Hit { rect: vis, action: Action::FocusWorkspace(wsp.id), workspace: Some(wsp.id) });
+        bar.hits.push(Hit {
+            rect: vis,
+            action: Action::FocusWorkspace(wsp.id),
+            right: first.is_some().then_some(Action::WindowMenu(wsp.id)),
+            middle: None,
+            workspace: Some(wsp.id),
+        });
         x += bw + BUTTON_GAP;
     }
 }

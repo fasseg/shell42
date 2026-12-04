@@ -1,4 +1,5 @@
-use crate::bar::{self, Action, BarState};
+use crate::bar::{self, Action, BarState, TrayClick};
+use services::tray::TrayCmd;
 use crate::control;
 use config::Config;
 use hypr::{Client, Event as HyprEvent, Hypr, Monitor, Workspace};
@@ -41,6 +42,8 @@ pub struct ShellApp {
     net: services::network::NetState,
     claude: services::claude::Usage,
     smetrics: services::smetrics::Smetrics,
+    tray: Vec<services::tray::Item>,
+    icons: bar::IconCache,
     _services: Option<services::Services>,
     /// Capture token -> (destination PNG, control reply).
     captures: Vec<(u64, String, std::sync::mpsc::Sender<String>)>,
@@ -65,6 +68,8 @@ impl ShellApp {
             net: Default::default(),
             claude: Default::default(),
             smetrics: Default::default(),
+            tray: Vec::new(),
+            icons: Default::default(),
             _services: None,
             captures: Vec::new(),
             _watcher: None,
@@ -118,6 +123,7 @@ impl ShellApp {
                     services::Update::Network(n) => self.net = n,
                     services::Update::Claude(c) => self.claude = c,
                     services::Update::Smetrics(s) => self.smetrics = s,
+                    services::Update::Tray(t) => self.tray = t,
                 }
                 self.redraw_bars(ctx);
             }
@@ -251,11 +257,28 @@ impl ShellApp {
         });
     }
 
-    fn act(&mut self, action: &Action) {
+    /// `at` = screen coordinates of the click (hint for tray items).
+    fn act(&mut self, action: &Action, at: (i32, i32)) {
         let res = match action {
             Action::FocusWorkspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
             Action::Popup(name) => {
                 log::info!("popup {name}: not implemented yet (M2)");
+                Ok(())
+            }
+            Action::WindowMenu(ws) => {
+                log::info!("window menu for workspace {ws}: not implemented yet (M2)");
+                Ok(())
+            }
+            Action::Tray { address, click } => {
+                let (x, y) = at;
+                let address = address.clone();
+                if let Some(s) = &self._services {
+                    match click {
+                        TrayClick::Activate => s.tray(TrayCmd::Activate { address, x, y }),
+                        TrayClick::Secondary => s.tray(TrayCmd::Secondary { address, x, y }),
+                        TrayClick::Menu => log::info!("tray menu: not implemented yet (M2)"),
+                    }
+                }
                 Ok(())
             }
         };
@@ -357,6 +380,9 @@ impl App for ShellApp {
                 net: &self.net,
                 claude: &self.claude,
                 smetrics: &self.smetrics,
+                tray: &self.tray,
+                icons: &self.icons,
+                icon_theme: Some(self.cfg.general.icon_theme.as_str()).filter(|t| *t != "auto"),
             };
             bar::paint(b, &model, text, canvas);
         }
@@ -373,10 +399,23 @@ impl App for ShellApp {
             ctx.redraw(b.surface);
         }
         match ev.kind {
-            PointerKind::Press(ui::button::LEFT) => {
-                if let Some(i) = hovered {
-                    let action = b.hits[i].action.clone();
-                    self.act(&action);
+            PointerKind::Press(button) => {
+                let Some(hit) = hovered.map(|i| &b.hits[i]) else { return };
+                let action = match button {
+                    ui::button::LEFT => Some(hit.action.clone()),
+                    ui::button::RIGHT => hit.right.clone(),
+                    ui::button::MIDDLE => hit.middle.clone(),
+                    _ => None,
+                };
+                let origin = self
+                    .view
+                    .monitors
+                    .iter()
+                    .find(|m| m.name == b.output.name)
+                    .map_or((0, 0), |m| (m.x, m.y));
+                let at = (origin.0 + ev.pos.x as i32, origin.1 + ev.pos.y as i32);
+                if let Some(a) = action {
+                    self.act(&a, at);
                 }
             }
             // Scrolling over the window buttons walks this monitor's workspaces.

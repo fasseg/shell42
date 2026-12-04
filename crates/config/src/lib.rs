@@ -105,6 +105,8 @@ impl Default for Temperature {
 pub struct General {
     pub font: String,
     pub icon_font: String,
+    /// Icon theme for tray/app icons; "auto" = the GTK theme.
+    pub icon_theme: String,
     pub font_size: f32,
     pub terminal: String,
     pub file_manager: String,
@@ -115,6 +117,7 @@ impl Default for General {
         Self {
             font: "Inter".into(),
             icon_font: "Symbols Nerd Font".into(),
+            icon_theme: "auto".into(),
             font_size: 16.0,
             terminal: "ghostty".into(),
             file_manager: "thunar".into(),
