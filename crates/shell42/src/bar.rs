@@ -63,6 +63,8 @@ pub struct Model<'a> {
     pub labels: &'a Labels,
     pub power: &'a PowerState,
     pub net: &'a NetState,
+    pub claude: &'a services::claude::Usage,
+    pub smetrics: &'a services::smetrics::Smetrics,
 }
 
 pub fn layer_spec(cfg: &Config) -> LayerSpec {
@@ -318,6 +320,56 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             };
             let glyph = services::power::battery_glyph(b.percentage, charging);
             pill.segs.push(p.text_seg(&format!("{glyph} {:.0}%", b.percentage), col));
+        }
+        "claude" => {
+            let u = m.claude;
+            let no_token = u.token == services::claude::Token::None;
+            let session = u.session();
+            if session.is_none() && !no_token {
+                return None;
+            }
+            pill.action = Action::Popup("claude");
+            pill.min_content = p.layout("\u{f09d1}  888%").width;
+            let (txt, col) = match session {
+                _ if no_token => ("n/a".to_owned(), t.fg_muted),
+                Some(r) => {
+                    let col = match services::claude::rank(r.pct, r.severity.as_deref(), m.cfg.claude.warn, m.cfg.claude.crit) {
+                        2 => t.red,
+                        1 => t.yellow,
+                        _ => t.fg,
+                    };
+                    (format!("{:.0}%", r.pct), col)
+                }
+                None => return None,
+            };
+            pill.segs.push(p.text_seg(&format!("\u{f09d1}  {txt}"), col));
+        }
+        "smetrics" => {
+            use services::smetrics::Health;
+            let sm = m.smetrics;
+            pill.action = Action::Popup("smetrics");
+            let sev_col = |s: &str| match s {
+                "critical" => t.red,
+                "warning" => t.yellow,
+                "info" => t.blue,
+                _ => t.fg,
+            };
+            match sm.health() {
+                Health::Hidden => return None,
+                Health::Ok => {
+                    let l = p.icon("\u{f048b}");
+                    pill.segs.push(Seg::Text(l, t.fg));
+                    let f = Font::new(&m.cfg.general.icon_font, 10.0);
+                    pill.segs.push(Seg::Badge(p.text.layout("\u{f012c}", &f), t.green));
+                }
+                Health::Warn => {
+                    let col = sev_col(sm.health_severity());
+                    let n = sm.alert_count();
+                    let label = if n > 0 { format!("\u{f0026} {n}") } else { "\u{f0026}".into() };
+                    pill.segs.push(p.text_seg(&label, col));
+                }
+                Health::Down => pill.segs.push(p.text_seg("!", t.red)),
+            }
         }
         "clock" => {
             pill.action = Action::Popup("calendar");

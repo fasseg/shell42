@@ -9,12 +9,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+config = { version = "0.1.0", path = "../config" }
 futures-util = "0.3.34"
 log = "0.4.35"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process"] }
 toml = "1.2.3"
+ureq = "3.5.2"
 zbus = { version = "6.6.0", default-features = false, features = ["tokio-multithread", "proxy", "service"] }
 
 [dev-dependencies]

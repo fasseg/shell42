@@ -30,6 +30,25 @@ pub struct Config {
     pub cpu: Cpu,
     pub temperature: Temperature,
     pub battery: BatteryCfg,
+    pub claude: Claude,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Claude {
+    pub enabled: bool,
+    pub interval_s: u64,
+    /// Let Claude Code renew an expired token (`claude -p`, costs a sliver of usage).
+    pub auto_refresh_token: bool,
+    /// Local thresholds when the API gives no severity.
+    pub warn: f64,
+    pub crit: f64,
+}
+
+impl Default for Claude {
+    fn default() -> Self {
+        Self { enabled: true, interval_s: 120, auto_refresh_token: true, warn: 75.0, crit: 90.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

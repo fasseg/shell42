@@ -39,6 +39,8 @@ pub struct ShellApp {
     labels: Labels,
     power: services::power::PowerState,
     net: services::network::NetState,
+    claude: services::claude::Usage,
+    smetrics: services::smetrics::Smetrics,
     _services: Option<services::Services>,
     /// Capture token -> (destination PNG, control reply).
     captures: Vec<(u64, String, std::sync::mpsc::Sender<String>)>,
@@ -61,6 +63,8 @@ impl ShellApp {
             labels: Labels::load(&config::config_dir()),
             power: Default::default(),
             net: Default::default(),
+            claude: Default::default(),
+            smetrics: Default::default(),
             _services: None,
             captures: Vec::new(),
             _watcher: None,
@@ -112,6 +116,8 @@ impl ShellApp {
                 match u {
                     services::Update::Power(p) => self.power = p,
                     services::Update::Network(n) => self.net = n,
+                    services::Update::Claude(c) => self.claude = c,
+                    services::Update::Smetrics(s) => self.smetrics = s,
                 }
                 self.redraw_bars(ctx);
             }
@@ -305,7 +311,7 @@ impl App for ShellApp {
         self.start_sys(ctx);
 
         let svc_tx = tx.clone();
-        match services::Services::start(move |u| {
+        match services::Services::start(&self.cfg, move |u| {
             let _ = svc_tx.send(Msg::Service(u));
         }) {
             Ok(s) => self._services = Some(s),
@@ -349,6 +355,8 @@ impl App for ShellApp {
                 labels: &self.labels,
                 power: &self.power,
                 net: &self.net,
+                claude: &self.claude,
+                smetrics: &self.smetrics,
             };
             bar::paint(b, &model, text, canvas);
         }

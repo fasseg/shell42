@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{network, power};
+use crate::{claude, network, power, smetrics};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,8 @@ use zbus::MessageStream;
 pub enum Update {
     Power(power::PowerState),
     Network(network::NetState),
+    Claude(claude::Usage),
+    Smetrics(smetrics::Smetrics),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -23,7 +25,13 @@ pub struct Services {
 }
 
 impl Services {
-    pub fn start(sink: impl Fn(Update) + Send + Sync + 'static) -> std::io::Result<Self> {
+    pub fn start(cfg: &config::Config, sink: impl Fn(Update) + Send + Sync + 'static) -> std::io::Result<Self> {
+        let claude_opts = claude::Options {
+            interval: Duration::from_secs(cfg.claude.interval_s.max(30)),
+            auto_refresh_token: cfg.claude.auto_refresh_token,
+        };
+        let claude_on = cfg.claude.enabled && cfg.bar.items.iter().any(|i| i == "claude");
+        let smetrics_on = cfg.bar.items.iter().any(|i| i == "smetrics");
         let sink: Sink = Arc::new(sink);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -35,6 +43,12 @@ impl Services {
             rt.block_on(async move {
                 tokio::spawn(supervise("upower", sink.clone(), power::run));
                 tokio::spawn(supervise("networkmanager", sink.clone(), network::run));
+                if smetrics_on {
+                    tokio::spawn(smetrics::run(sink.clone()));
+                }
+                if claude_on {
+                    tokio::spawn(claude::run(sink.clone(), claude_opts));
+                }
                 std::future::pending::<()>().await;
             });
         })?;
