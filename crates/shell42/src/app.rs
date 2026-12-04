@@ -209,7 +209,8 @@ impl ShellApp {
         match msg {
             Msg::HyprConnected => self.schedule_resync(ctx),
             Msg::Hypr(ev) => match ev {
-                HyprEvent::Other { .. } | HyprEvent::ActiveWindow { .. } => {}
+                // Focus changes move the window-button highlight, so they resync too.
+                HyprEvent::Other { .. } => {}
                 _ => self.schedule_resync(ctx),
             },
             Msg::ConfigChanged => self.reload(ctx),
@@ -489,7 +490,7 @@ impl ShellApp {
     /// `at` = screen coordinates of the click (hint for tray items); `bar`/`anchor` = origin.
     fn act(&mut self, ctx: &mut Ctx<Self>, action: &Action, at: (i32, i32), bar: usize, anchor: Rect) {
         let res = match action {
-            Action::FocusWorkspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
+            Action::FocusWindow(addr) => self.hypr.dispatch(&format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{addr}")))),
             Action::Popup(kind) => {
                 self.toggle_popup(ctx, bar, kind.clone(), anchor);
                 Ok(())

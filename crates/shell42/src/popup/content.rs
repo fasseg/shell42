@@ -17,7 +17,7 @@ pub fn build(kind: &Kind, m: &Model, st: &mut State, u: &mut Ui) {
     match kind {
         Kind::AppMenu => app_menu(m, st, u),
         Kind::AppList => app_list(m, st, u),
-        Kind::WindowMenu(ws) => window_menu(m, *ws, u),
+        Kind::WindowMenu(addr) => window_menu(m, addr, u),
         Kind::Workspaces => workspaces(m, st, u),
         Kind::Cpu => cpu(m, u),
         Kind::Temperature => temperature(m, u),
@@ -193,9 +193,9 @@ fn app_list(m: &Model, st: &State, u: &mut Ui) {
 
 // ---------------------------------------------------------------- windows / workspaces
 
-fn window_menu(m: &Model, ws: i64, u: &mut Ui) {
+fn window_menu(m: &Model, address: &str, u: &mut Ui) {
     let t = u.t;
-    let Some(win) = m.view.clients.iter().filter(|c| c.workspace.id == ws).min_by_key(|c| c.focus_history_id) else {
+    let Some(win) = m.view.clients.iter().find(|c| c.address == address) else {
         u.label("No window", t.fg_muted);
         return;
     };
@@ -207,7 +207,7 @@ fn window_menu(m: &Model, ws: i64, u: &mut Ui) {
     }
     u.sep();
     u.small("Move to workspace", t.fg_muted);
-    let mut ids: Vec<i64> = m.view.workspaces.iter().map(|w| w.id).filter(|id| *id > 0 && *id != ws).collect();
+    let mut ids: Vec<i64> = m.view.workspaces.iter().map(|w| w.id).filter(|id| *id > 0 && *id != win.workspace.id).collect();
     ids.sort_unstable();
     for id in &ids {
         let first = m.view.clients.iter().filter(|c| c.workspace.id == *id).min_by_key(|c| c.focus_history_id);

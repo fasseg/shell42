@@ -16,7 +16,8 @@ use ::ui::{Anchor, Ctx, KeyboardMode, Layer, LayerSpec, OutputRef, Point, Rect, 
 pub enum Kind {
     AppMenu,
     AppList,
-    WindowMenu(i64),
+    /// Window address.
+    WindowMenu(String),
     Workspaces,
     Cpu,
     Temperature,

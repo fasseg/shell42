@@ -18,7 +18,8 @@ static LOGO_SVG: &[u8] = include_bytes!("../../../assets/shell42.svg");
 /// What a click on a bar region does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    FocusWorkspace(i64),
+    /// Window address (`0x…`).
+    FocusWindow(String),
     Popup(Kind),
     Tray { address: String, click: TrayClick },
     ToggleMute(AudioTarget),
@@ -652,22 +653,17 @@ pub fn button_width(n: usize, avail: f32, max: f32, min: f32) -> f32 {
 
 fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, active_ws: Option<i64>) {
     let t = &m.cfg.theme;
-    let mut ws: Vec<_> = m
-        .view
-        .workspaces
-        .iter()
-        .filter(|w| w.id > 0 && w.monitor == bar.output.name)
-        .collect();
-    ws.sort_by_key(|w| w.id);
-    let bw = button_width(ws.len(), area.w, m.cfg.bar.window_button.max_width as f32, m.cfg.bar.window_button.min_width as f32);
+    // One button per window on this monitor's regular workspaces, by workspace then position.
+    let on_here = |ws: i64| m.view.workspaces.iter().any(|w| w.id == ws && w.monitor == bar.output.name);
+    let mut wins: Vec<_> = m.view.clients.iter().filter(|c| c.mapped && c.workspace.id > 0 && on_here(c.workspace.id)).collect();
+    wins.sort_by_key(|c| (c.workspace.id, c.at[0], c.at[1]));
+    // Highlight: the most recently focused window of the monitor's visible workspace.
+    let current = wins.iter().filter(|c| Some(c.workspace.id) == active_ws).min_by_key(|c| c.focus_history_id).map(|c| c.address.clone());
+    let bw = button_width(wins.len(), area.w, m.cfg.bar.window_button.max_width as f32, m.cfg.bar.window_button.min_width as f32);
     let mut x = area.x;
-    for wsp in ws {
-        let first = m.view.clients.iter().find(|c| c.workspace.id == wsp.id && c.mapped);
-        let label = match first {
-            Some(c) => m.labels.display_for(&c.class, &c.title),
-            None => "empty".into(),
-        };
-        let active = Some(wsp.id) == active_ws;
+    for win in wins {
+        let label = m.labels.display_for(&win.class, &win.title);
+        let active = current.as_deref() == Some(win.address.as_str());
         let r = Rect::new(x, area.y, bw, area.h);
         if r.x >= area.right() {
             break;
@@ -694,15 +690,15 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
         let l = p.layout(&label);
         let inner = vis.inset(PAD_X.min(vis.w / 4.0), 0.0);
         let tx = if l.width <= inner.w { inner.x + (inner.w - l.width) / 2.0 } else { inner.x };
-        let col = if first.is_some() { t.fg } else { t.fg_muted };
+        let col = if Some(win.workspace.id) == active_ws { t.fg } else { t.fg_muted };
         p.c.text_clipped(p.text, &l, tx, r.y + (r.h - l.height) / 2.0, col, inner);
         bar.hits.push(Hit {
             rect: vis,
             pill: vis,
-            action: Action::FocusWorkspace(wsp.id),
-            right: first.is_some().then_some(Action::Popup(Kind::WindowMenu(wsp.id))),
+            action: Action::FocusWindow(win.address.clone()),
+            right: Some(Action::Popup(Kind::WindowMenu(win.address.clone()))),
             middle: None,
-            workspace: Some(wsp.id),
+            workspace: Some(win.workspace.id),
             audio: None,
             tooltip: None,
         });
