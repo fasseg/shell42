@@ -152,7 +152,7 @@ impl Hidpp {
 
     fn write(&self, p: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
-        let n = (&*self.fd.get_ref()).write(p)?;
+        let n = self.fd.get_ref().write(p)?;
         if n != p.len() {
             return Err(std::io::Error::other("short write"));
         }
@@ -164,7 +164,7 @@ impl Hidpp {
         loop {
             let mut guard = self.fd.readable().await?;
             let mut buf = [0u8; 20];
-            match guard.try_io(|f| (&*f.get_ref()).read(&mut buf)) {
+            match guard.try_io(|f| f.get_ref().read(&mut buf)) {
                 Ok(r) => return r.map(|n| buf[..n].to_vec()),
                 Err(_would_block) => continue,
             }
@@ -291,7 +291,7 @@ pub fn merge(old: &[Device], fresh: Vec<Device>) -> Vec<Device> {
             out.push(Device { online: false, ..o.clone() });
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|d| d.name.to_lowercase());
     out
 }
 
