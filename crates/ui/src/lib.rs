@@ -6,6 +6,7 @@
 
 mod canvas;
 mod geom;
+mod hyprland;
 mod shell;
 mod text;
 
@@ -18,6 +19,7 @@ pub use shell::{
 pub use smithay_client_toolkit::reexports::calloop;
 pub use smithay_client_toolkit::shell::wlr_layer::{Anchor, Layer};
 pub use text::{Font, TextEngine, TextLayout};
+pub use tiny_skia::Pixmap;
 
 /// Linux input button codes.
 pub mod button {

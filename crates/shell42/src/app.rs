@@ -30,12 +30,14 @@ pub struct ShellApp {
     pub view: HyprView,
     bars: Vec<BarState>,
     resync_pending: bool,
+    /// Capture token -> (destination PNG, control reply).
+    captures: Vec<(u64, String, std::sync::mpsc::Sender<String>)>,
     _watcher: Option<config::Watcher>,
 }
 
 impl ShellApp {
     pub fn new(cfg: Config, hypr: Hypr) -> Self {
-        Self { cfg, hypr, view: HyprView::default(), bars: Vec::new(), resync_pending: false, _watcher: None }
+        Self { cfg, hypr, view: HyprView::default(), bars: Vec::new(), resync_pending: false, captures: Vec::new(), _watcher: None }
     }
 
     fn resync(&mut self, ctx: &mut Ctx<Self>) {
@@ -74,6 +76,18 @@ impl ShellApp {
             },
             Msg::ConfigChanged => self.reload(ctx),
             Msg::Control(req) => {
+                // `capture` replies asynchronously once the frame arrives.
+                if let Some(rest) = req.cmd.strip_prefix("capture ") {
+                    let mut it = rest.split_whitespace();
+                    match (it.next(), it.next()) {
+                        (Some(addr), Some(path)) => match ctx.capture_window(addr, false) {
+                            Some(token) => self.captures.push((token, path.to_owned(), req.reply)),
+                            None => drop(req.reply.send("error: capture unavailable".into())),
+                        },
+                        _ => drop(req.reply.send("error: usage: capture <0xaddress> <file.png>".into())),
+                    }
+                    return;
+                }
                 let reply = self.command(ctx, &req.cmd);
                 let _ = req.reply.send(reply);
             }
@@ -178,8 +192,41 @@ impl ShellApp {
     }
 }
 
+/// Global shortcuts registered with Hyprland as `shell42:<id>`.
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("launcher", "Open the application launcher"),
+    ("passmenu", "Open the password picker"),
+    ("clipboard", "Open clipboard history"),
+    ("overview", "Toggle the workspace overview"),
+    ("switcher", "Alt+Tab workspace switcher"),
+    ("notifications", "Toggle the notification center"),
+];
+
 impl App for ShellApp {
+    fn shortcut(&mut self, _ctx: &mut Ctx<Self>, name: &str, pressed: bool) {
+        log::info!("shortcut shell42:{name} {}", if pressed { "pressed" } else { "released" });
+    }
+
+    fn captured(&mut self, _ctx: &mut Ctx<Self>, token: u64, frame: Option<ui::Pixmap>) {
+        let Some(i) = self.captures.iter().position(|c| c.0 == token) else { return };
+        let (_, path, reply) = self.captures.remove(i);
+        let msg = match frame {
+            Some(pm) => match pm.save_png(&path) {
+                Ok(()) => format!("{}x{} -> {path}", pm.width(), pm.height()),
+                Err(e) => format!("error: {e}"),
+            },
+            None => "error: capture failed".into(),
+        };
+        let _ = reply.send(msg);
+    }
+
     fn init(&mut self, ctx: &mut Ctx<Self>) {
+        for (id, desc) in SHORTCUTS {
+            if !ctx.register_shortcut(id, desc) {
+                log::warn!("global shortcuts unavailable");
+                break;
+            }
+        }
         let (tx, rx) = channel::channel::<Msg>();
         let _ = ctx.loop_handle().insert_source(rx, |ev, _, shell| {
             if let channel::Event::Msg(msg) = ev {

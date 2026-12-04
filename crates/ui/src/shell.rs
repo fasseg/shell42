@@ -1,5 +1,6 @@
 use crate::canvas::Canvas;
 use crate::geom::Point;
+use crate::hyprland::{CaptureData, ExportManager, PendingCapture, ShortcutData, ShortcutsManager};
 use crate::text::TextEngine;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
@@ -100,6 +101,10 @@ pub trait App: Sized + 'static {
     fn pointer(&mut self, ctx: &mut Ctx<Self>, ev: PointerEvent);
     /// The compositor closed `id` (e.g. its output went away); the surface is already gone.
     fn surface_closed(&mut self, _ctx: &mut Ctx<Self>, _id: SurfaceId) {}
+    /// A `shell42:<name>` global shortcut was pressed or released.
+    fn shortcut(&mut self, _ctx: &mut Ctx<Self>, _name: &str, _pressed: bool) {}
+    /// Result of `Ctx::capture_window` (`None` = failed).
+    fn captured(&mut self, _ctx: &mut Ctx<Self>, _token: u64, _frame: Option<tiny_skia::Pixmap>) {}
 }
 
 struct Surface {
@@ -135,12 +140,18 @@ pub struct Ctx<A: App> {
     signal: LoopSignal,
     compositor: CompositorState,
     layer_shell: LayerShell,
-    shm: Shm,
+    pub(crate) shm: Shm,
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     surfaces: Vec<Surface>,
     next_id: u64,
     pub text: TextEngine,
+    shortcuts_mgr: Option<ShortcutsManager>,
+    shortcuts: Vec<wayland_protocols_hyprland::global_shortcuts::v1::client::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1>,
+    export_mgr: Option<ExportManager>,
+    pub(crate) captures: Vec<PendingCapture>,
+    pub(crate) capture_pool: Option<SlotPool>,
+    next_token: u64,
 }
 
 impl<A: App> Ctx<A> {
@@ -228,6 +239,28 @@ impl<A: App> Ctx<A> {
         self.surfaces.iter().find(|s| s.id == id).map(|s| (s.size, s.scale120 as f32 / 120.0))
     }
 
+    /// Registers `shell42:<id>`; Hyprland binds it with `hl.dsp.global("shell42:<id>")`.
+    /// Returns false when the compositor lacks the protocol.
+    pub fn register_shortcut(&mut self, id: &str, description: &str) -> bool {
+        let Some(m) = &self.shortcuts_mgr else { return false };
+        let sc = m.register_shortcut(id.into(), "shell42".into(), description.into(), String::new(), &self.qh, ShortcutData(id.into()));
+        self.shortcuts.push(sc);
+        true
+    }
+
+    /// Captures a window by its Hyprland address (`0x…`). The result arrives via
+    /// `App::captured` with the returned token. `None` if capture is unavailable.
+    pub fn capture_window(&mut self, address: &str, overlay_cursor: bool) -> Option<u64> {
+        let m = self.export_mgr.as_ref()?;
+        let addr = u64::from_str_radix(address.trim_start_matches("0x"), 16).ok()?;
+        let token = self.next_token;
+        self.next_token += 1;
+        // Hyprland identifies toplevels by the low 32 bits of the window address.
+        let frame = m.capture_toplevel(overlay_cursor as i32, (addr & 0xffff_ffff) as u32, &self.qh, CaptureData(token));
+        self.captures.push(PendingCapture::new(token, frame));
+        Some(token)
+    }
+
     fn index_of_wl(&self, wl: &wl_surface::WlSurface) -> Option<usize> {
         self.surfaces.iter().position(|s| s.layer.wl_surface() == wl)
     }
@@ -264,6 +297,12 @@ pub fn run<A: App>(app: A) -> Result<(), Box<dyn std::error::Error>> {
         surfaces: Vec::new(),
         next_id: 1,
         text: TextEngine::new(),
+        shortcuts_mgr: bind_opt(&globals, &qh),
+        shortcuts: Vec::new(),
+        export_mgr: globals.bind::<ExportManager, _, _>(&qh, 1..=2, NoEvents).ok(),
+        captures: Vec::new(),
+        capture_pool: None,
+        next_token: 1,
     };
     if ctx.fractional.is_none() || ctx.viewporter.is_none() {
         log::warn!("no fractional-scale/viewporter; falling back to integer scaling");

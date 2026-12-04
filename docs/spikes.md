@@ -21,6 +21,15 @@ Release build, 3 outputs (2560×1440, 1920×1080, 3072×1920 @ 1.333), clock wit
 - VmRSS 23.6 MB (RssAnon 2.3 MB, RssFile 19.4 MB — fonts and libs), binary 5.6 MB.
 - 0 CPU ticks over 10 s.
 
-## Pending
-- `hyprland_toplevel_export_v1`: capture one window frame into a pixmap (M6 risk).
-- `hyprland_global_shortcuts_v1`: register `shell42:*` and trigger from a `global` bind.
+## Global shortcuts — PASS
+`hyprland_global_shortcuts_manager_v1.register_shortcut(id, app_id="shell42", …)` shows up in
+`hyprctl globalshortcuts` as `shell42:<id>`; `hl.dsp.global("shell42:launcher")` (dispatch or bind)
+delivers `pressed` to the client. Bind in hyprland.lua as
+`hl.bind("ALT + SPACE", hl.dsp.global("shell42:launcher"))`. Registering an id twice is a fatal
+protocol error (`already_taken`) — the single-instance check prevents that.
+
+## Toplevel export — PASS
+`capture_toplevel(overlay_cursor, handle = address & 0xffffffff)` works for windows on
+**non-visible** workspaces too. 2552×1328 frame in ~0.86 s round trip (debug build, cold pool;
+includes PNG encode). Buffer arrives opaque (alpha 255); `flags.y_invert` is honoured.
+Previews must be downscaled before caching (full-size RGBA ≈ 13.5 MB per window).
