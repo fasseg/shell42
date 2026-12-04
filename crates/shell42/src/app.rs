@@ -17,6 +17,7 @@ pub enum Msg {
     HyprConnected,
     ConfigChanged,
     Control(control::Request),
+    Service(services::Update),
 }
 
 /// Compositor state as the bar needs it; refreshed from `j/` queries.
@@ -36,6 +37,9 @@ pub struct ShellApp {
     sys: SysStats,
     sampler: Sampler,
     labels: Labels,
+    power: services::power::PowerState,
+    net: services::network::NetState,
+    _services: Option<services::Services>,
     /// Capture token -> (destination PNG, control reply).
     captures: Vec<(u64, String, std::sync::mpsc::Sender<String>)>,
     _watcher: Option<config::Watcher>,
@@ -55,6 +59,9 @@ impl ShellApp {
             sys,
             sampler,
             labels: Labels::load(&config::config_dir()),
+            power: Default::default(),
+            net: Default::default(),
+            _services: None,
             captures: Vec::new(),
             _watcher: None,
             cfg,
@@ -101,6 +108,13 @@ impl ShellApp {
                 _ => self.schedule_resync(ctx),
             },
             Msg::ConfigChanged => self.reload(ctx),
+            Msg::Service(u) => {
+                match u {
+                    services::Update::Power(p) => self.power = p,
+                    services::Update::Network(n) => self.net = n,
+                }
+                self.redraw_bars(ctx);
+            }
             Msg::Control(req) => {
                 // `capture` replies asynchronously once the frame arrives.
                 if let Some(rest) = req.cmd.strip_prefix("capture ") {
@@ -290,6 +304,14 @@ impl App for ShellApp {
         self.start_clock(ctx);
         self.start_sys(ctx);
 
+        let svc_tx = tx.clone();
+        match services::Services::start(move |u| {
+            let _ = svc_tx.send(Msg::Service(u));
+        }) {
+            Ok(s) => self._services = Some(s),
+            Err(e) => log::error!("services: {e}"),
+        }
+
         let ctl = tx.clone();
         if let Err(e) = control::serve(move |req| {
             let _ = ctl.send(Msg::Control(req));
@@ -320,7 +342,14 @@ impl App for ShellApp {
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
         if let Some(b) = self.bars.iter_mut().find(|b| b.surface == id) {
-            let model = bar::Model { cfg: &self.cfg, view: &self.view, sys: &self.sys, labels: &self.labels };
+            let model = bar::Model {
+                cfg: &self.cfg,
+                view: &self.view,
+                sys: &self.sys,
+                labels: &self.labels,
+                power: &self.power,
+                net: &self.net,
+            };
             bar::paint(b, &model, text, canvas);
         }
     }
@@ -343,12 +372,10 @@ impl App for ShellApp {
                 }
             }
             // Scrolling over the window buttons walks this monitor's workspaces.
-            PointerKind::Scroll { dy, .. } if dy.abs() >= 0.5 => {
-                if hovered.is_some_and(|i| b.hits[i].workspace.is_some()) {
-                    let dir = if dy > 0.0 { "m+1" } else { "m-1" };
-                    if let Err(e) = self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = \"{dir}\" }})")) {
-                        log::warn!("scroll: {e}");
-                    }
+            PointerKind::Scroll { dy, .. } if dy.abs() >= 0.5 && hovered.is_some_and(|i| b.hits[i].workspace.is_some()) => {
+                let dir = if dy > 0.0 { "m+1" } else { "m-1" };
+                if let Err(e) = self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = \"{dir}\" }})")) {
+                    log::warn!("scroll: {e}");
                 }
             }
             _ => {}

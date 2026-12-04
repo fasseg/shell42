@@ -1,4 +1,9 @@
 //! Machine-global services. Each module owns one source of state.
 
 pub mod labels;
+pub mod network;
+pub mod power;
+pub mod runtime;
 pub mod sys;
+
+pub use runtime::{Services, Update};

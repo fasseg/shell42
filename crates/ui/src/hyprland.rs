@@ -130,7 +130,7 @@ fn read_pixels<A: App>(shell: &mut Shell<A>, i: usize) -> Option<Pixmap> {
         let sy = if c.y_invert { h as usize - 1 - y } else { y };
         let src = &data[sy * stride as usize..][..w as usize * 4];
         let dst = &mut out[y * w as usize * 4..][..w as usize * 4];
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
             let (r, b) = if bgr { (s[2], s[0]) } else { (s[0], s[2]) };
             // Compositor buffers are premultiplied, like tiny-skia.
             d.copy_from_slice(&[r, s[1], b, if opaque { 255 } else { s[3] }]);

@@ -3,6 +3,8 @@
 use crate::app::HyprView;
 use config::{Color, Config, Position};
 use services::labels::Labels;
+use services::network::NetState;
+use services::power::{ChargeState, PowerState};
 use services::sys::SysStats;
 use std::rc::Rc;
 use ui::{
@@ -59,6 +61,8 @@ pub struct Model<'a> {
     pub view: &'a HyprView,
     pub sys: &'a SysStats,
     pub labels: &'a Labels,
+    pub power: &'a PowerState,
+    pub net: &'a NetState,
 }
 
 pub fn layer_spec(cfg: &Config) -> LayerSpec {
@@ -88,6 +92,8 @@ enum Seg {
     Text(Rc<TextLayout>, Color),
     Graph { w: f32, series: Vec<(Vec<f32>, Color)> },
     Image(Rc<Pixmap>, f32),
+    /// Zero-width overlay at the lower right of the previous segment.
+    Badge(Rc<TextLayout>, Color),
 }
 
 impl Seg {
@@ -96,6 +102,7 @@ impl Seg {
             Seg::Text(l, _) => l.width,
             Seg::Graph { w, .. } => *w,
             Seg::Image(_, s) => *s,
+            Seg::Badge(..) => 0.0,
         }
     }
 }
@@ -165,6 +172,9 @@ impl Painter<'_, '_> {
                 }
                 Seg::Image(pm, size) => {
                     self.c.pixmap(pm, Rect::new(cx, r.y + (self.ih - size) / 2.0, *size, *size));
+                }
+                Seg::Badge(l, col) => {
+                    self.c.text(self.text, l, cx - l.width * 0.6, r.bottom() - l.height - 2.0, *col);
                 }
             }
             cx += s.width();
@@ -281,6 +291,33 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             pill.min_content = p.layout("\u{f050f} 888°C").width;
             let col = if c >= m.cfg.temperature.warn { t.yellow } else { t.fg };
             pill.segs.push(p.text_seg(&format!("\u{f050f} {c:.0}°C"), col));
+        }
+        "network" => {
+            if !m.net.available {
+                return None;
+            }
+            pill.action = Action::Popup("network");
+            let l = p.icon(m.net.glyph());
+            pill.segs.push(Seg::Text(l, t.fg));
+            if m.net.vpn_active() {
+                let f = Font::new(&m.cfg.general.icon_font, 10.0);
+                pill.segs.push(Seg::Badge(p.text.layout("\u{f0582}", &f), t.green));
+            }
+        }
+        "battery" => {
+            let b = m.power.laptop.as_ref()?;
+            pill.action = Action::Popup("battery");
+            pill.min_content = p.layout("\u{f0084} 100%").width;
+            let charging = matches!(b.state, ChargeState::Charging | ChargeState::Full | ChargeState::PendingCharge) && !m.power.on_battery;
+            let col = if b.percentage <= m.cfg.battery.crit {
+                t.red
+            } else if b.percentage <= m.cfg.battery.warn {
+                t.yellow
+            } else {
+                t.fg
+            };
+            let glyph = services::power::battery_glyph(b.percentage, charging);
+            pill.segs.push(p.text_seg(&format!("{glyph} {:.0}%", b.percentage), col));
         }
         "clock" => {
             pill.action = Action::Popup("calendar");

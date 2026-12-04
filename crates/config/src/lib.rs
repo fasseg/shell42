@@ -29,6 +29,22 @@ pub struct Config {
     pub clock: Clock,
     pub cpu: Cpu,
     pub temperature: Temperature,
+    pub battery: BatteryCfg,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatteryCfg {
+    /// Percent at or below which the bar turns yellow.
+    pub warn: f64,
+    /// Percent at or below which the bar turns red.
+    pub crit: f64,
+}
+
+impl Default for BatteryCfg {
+    fn default() -> Self {
+        Self { warn: 20.0, crit: 10.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
