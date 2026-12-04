@@ -2,8 +2,10 @@ mod app;
 mod bar;
 mod notifications;
 mod osd;
+mod overview;
 mod popup;
 mod rearrange;
+mod switcher;
 mod tooltip;
 mod control;
 

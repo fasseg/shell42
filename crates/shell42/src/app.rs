@@ -99,6 +99,18 @@ pub struct ShellApp {
     battery_alert: u8,
     temp_alert: bool,
     internal_next: u32,
+    thumbs: crate::overview::Thumbs,
+    /// Capture token -> window address (in flight).
+    thumb_reqs: std::collections::HashMap<u64, String>,
+    /// Windows waiting for a capture slot.
+    thumb_queue: std::collections::VecDeque<String>,
+    /// Lazily loaded (outer None = not tried yet).
+    wallpaper: Option<Option<std::rc::Rc<ui::Pixmap>>>,
+    overview: Option<crate::overview::Overview>,
+    switcher: Option<crate::switcher::Switcher>,
+    switch_serial: u64,
+    /// Workspace ids, most recently focused first.
+    mru: Vec<i64>,
     /// Secret prompts waiting behind the open one.
     secrets: std::collections::VecDeque<services::nm_agent::SecretRequest>,
     tray: Vec<services::tray::Item>,
@@ -145,6 +157,14 @@ impl ShellApp {
             profiles: Default::default(),
             idle: cfg.power.idle_inhibit_default,
             secrets: Default::default(),
+            thumbs: Default::default(),
+            thumb_reqs: Default::default(),
+            thumb_queue: Default::default(),
+            wallpaper: None,
+            overview: None,
+            switcher: None,
+            switch_serial: 0,
+            mru: Vec::new(),
             osd: None,
             osd_serial: 0,
             outputs: Vec::new(),
@@ -179,6 +199,9 @@ impl ShellApp {
                 self.view.monitors = m;
                 self.view.workspaces = w;
                 self.view.clients = c;
+                self.track_mru();
+                self.thumbs.retain(|a, _| self.view.clients.iter().any(|c| &c.address == a));
+                self.redraw_views(ctx);
                 self.redraw_bars(ctx);
                 self.refresh_popup(ctx);
             }
@@ -348,6 +371,14 @@ impl ShellApp {
             }
             ["notify-clear"] => {
                 self.notif_clear(ctx);
+                "ok".into()
+            }
+            ["overview"] => {
+                self.overview_toggle(ctx);
+                "ok".into()
+            }
+            ["switcher"] => {
+                self.switcher_step(ctx, 1, false);
                 "ok".into()
             }
             ["idle", rest @ ..] => {
@@ -521,6 +552,14 @@ impl ShellApp {
         if let Err(e) = res {
             log::warn!("{action:?}: {e}");
         }
+    }
+}
+
+/// Hands freed capture frames back to the OS (glibc keeps large freed chunks otherwise).
+fn trim_heap() {
+    // SAFETY: malloc_trim has no preconditions; it only releases free heap memory.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -979,6 +1018,167 @@ impl ShellApp {
             p.hovered = Some(p.id) == hovered;
         }
         self.stack_refresh(ctx);
+    }
+
+    fn track_mru(&mut self) {
+        if self.switcher.is_some() {
+            return;
+        }
+        if let Some(id) = self.view.monitors.iter().find(|m| m.focused).map(|m| m.active_workspace.id).filter(|id| *id > 0)
+            && self.mru.first() != Some(&id)
+        {
+            self.mru.retain(|x| *x != id);
+            self.mru.insert(0, id);
+            self.mru.truncate(64);
+        }
+    }
+
+    fn redraw_views(&self, ctx: &mut Ctx<Self>) {
+        if let Some(o) = &self.overview {
+            for (s, _) in &o.surfaces {
+                ctx.redraw(*s);
+            }
+        }
+        if let Some(s) = &self.switcher {
+            ctx.redraw(s.surface);
+        }
+    }
+
+    /// Captures thumbnails of the windows on `ws` (all regular workspaces if `None`).
+    fn request_thumbs(&mut self, ctx: &mut Ctx<Self>, ws: Option<&[i64]>) {
+        let addrs: Vec<String> = self
+            .view
+            .clients
+            .iter()
+            .filter(|c| c.mapped && c.workspace.id > 0 && ws.is_none_or(|w| w.contains(&c.workspace.id)))
+            .map(|c| c.address.clone())
+            .collect();
+        for a in addrs {
+            if !self.thumb_reqs.values().any(|x| *x == a) && !self.thumb_queue.contains(&a) {
+                self.thumb_queue.push_back(a);
+            }
+        }
+        self.pump_thumbs(ctx);
+    }
+
+    /// At most two captures in flight: each holds a full-size frame.
+    fn pump_thumbs(&mut self, ctx: &mut Ctx<Self>) {
+        while self.thumb_reqs.len() < 2 {
+            let Some(a) = self.thumb_queue.pop_front() else { break };
+            if let Some(token) = ctx.capture_window(&a, false) {
+                self.thumb_reqs.insert(token, a);
+            }
+        }
+    }
+
+    fn wallpaper(&mut self) -> Option<std::rc::Rc<ui::Pixmap>> {
+        if self.wallpaper.is_none() {
+            self.wallpaper = Some(crate::overview::load_wallpaper(&self.cfg.overview.wallpaper));
+        }
+        self.wallpaper.clone().flatten()
+    }
+
+    fn overview_toggle(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(o) = self.overview.take() {
+            for (s, _) in o.surfaces {
+                ctx.destroy(s);
+            }
+            trim_heap();
+            return;
+        }
+        self.close_switcher(ctx);
+        self.close_popup(ctx);
+        self.wallpaper();
+        let focused = self.focused_output().map(|o| o.name.clone());
+        let outs = self.outputs.clone();
+        let surfaces = outs
+            .iter()
+            .filter(|o| self.view.monitors.iter().any(|m| m.name == o.name))
+            .map(|o| (ctx.create_layer(o, &crate::overview::spec(Some(&o.name) == focused.as_ref())), o.name.clone()))
+            .collect();
+        self.overview = Some(crate::overview::Overview { surfaces, pointer: None });
+        self.request_thumbs(ctx, None);
+    }
+
+    fn overview_click(&mut self, ctx: &mut Ctx<Self>, surface: SurfaceId, pos: ui::Point) {
+        use crate::overview::{Hit, hit, layout};
+        let Some(o) = &self.overview else { return };
+        let Some((_, out)) = o.surfaces.iter().find(|(s, _)| *s == surface) else { return };
+        let Some(mon) = self.view.monitors.iter().find(|m| &m.name == out) else { return };
+        let Some(((w, h), _)) = ctx.geometry(surface) else { return };
+        let tiles = layout(&self.view, mon, &self.cfg.overview, w as f32, h as f32);
+        let res = match hit(&self.view, mon, &tiles, pos) {
+            Hit::Window(a) => self.hypr.dispatch(&format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{a}")))),
+            Hit::Workspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
+            Hit::Close => Ok(()),
+        };
+        if let Err(e) = res {
+            log::warn!("overview: {e}");
+        }
+        self.overview_toggle(ctx);
+    }
+
+    /// Opens the switcher (moving to the next workspace) or steps it.
+    fn switcher_step(&mut self, ctx: &mut Ctx<Self>, d: i32, hold: bool) {
+        let dur = Duration::from_millis(self.cfg.switcher.anim_ms);
+        if let Some(s) = self.switcher.as_mut() {
+            s.step(d, dur);
+            ctx.animate(s.surface, dur);
+            self.arm_switcher_timeout(ctx);
+            return;
+        }
+        let Some(mon) = self.view.monitors.iter().find(|m| m.focused).cloned() else { return };
+        let items = crate::switcher::items(&self.view, &mon, &self.mru, self.cfg.switcher.mru);
+        if items.len() < 2 {
+            return;
+        }
+        let Some(out) = self.outputs.iter().find(|o| o.name == mon.name).cloned() else { return };
+        self.close_popup(ctx);
+        self.wallpaper();
+        let cur = items.iter().position(|w| *w == mon.active_workspace.id).unwrap_or(0);
+        let (_, ch) = crate::switcher::card(&self.cfg.switcher, &mon);
+        let surface = ctx.create_layer(&out, &crate::switcher::spec(ch));
+        self.request_thumbs(ctx, Some(&items));
+        let mut s = crate::switcher::Switcher { surface, output: out.name.clone(), items, sel: cur, from: cur as f32, moved: Instant::now(), serial: 0, hold };
+        s.step(d, dur);
+        ctx.animate(surface, dur);
+        self.switcher = Some(s);
+        self.arm_switcher_timeout(ctx);
+    }
+
+    /// Switches anyway after `timeout_s` without input (Alt release missed).
+    fn arm_switcher_timeout(&mut self, ctx: &mut Ctx<Self>) {
+        self.switch_serial += 1;
+        let serial = self.switch_serial;
+        let Some(s) = self.switcher.as_mut() else { return };
+        s.serial = serial;
+        let t = Duration::from_secs(self.cfg.switcher.timeout_s.max(1));
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(t), move |_, _, shell| {
+            match shell.app.switcher.as_ref() {
+                Some(s) if s.serial == serial && s.hold => shell.app.switcher_confirm(&mut shell.ctx),
+                Some(s) if s.serial == serial => shell.app.close_switcher(&mut shell.ctx),
+                _ => {}
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    fn switcher_confirm(&mut self, ctx: &mut Ctx<Self>) {
+        let Some(s) = self.switcher.take() else { return };
+        ctx.destroy(s.surface);
+        trim_heap();
+        if let Some(ws) = s.items.get(s.sel)
+            && let Err(e) = self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})"))
+        {
+            log::warn!("switcher: {e}");
+        }
+    }
+
+    fn close_switcher(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(s) = self.switcher.take() {
+            ctx.destroy(s.surface);
+            trim_heap();
+        }
     }
 
     fn focused_output(&self) -> Option<&OutputRef> {
@@ -1569,12 +1769,23 @@ impl App for ShellApp {
                 self.command(ctx, "notifications");
                 return;
             }
+            "overview" => return self.overview_toggle(ctx),
+            "switcher" => return self.switcher_step(ctx, 1, true),
             _ => return,
         };
         self.toggle_picker(ctx, kind);
     }
 
-    fn captured(&mut self, _ctx: &mut Ctx<Self>, token: u64, frame: Option<ui::Pixmap>) {
+    fn captured(&mut self, ctx: &mut Ctx<Self>, token: u64, frame: Option<ui::Pixmap>) {
+        if let Some(addr) = self.thumb_reqs.remove(&token) {
+            let m = crate::overview::THUMB_MAX;
+            if let Some(pm) = frame.and_then(|f| ui::image::downscale(&f, m, m)) {
+                self.thumbs.insert(addr, std::rc::Rc::new(pm));
+                self.redraw_views(ctx);
+            }
+            self.pump_thumbs(ctx);
+            return;
+        }
         let Some(i) = self.captures.iter().position(|c| c.0 == token) else { return };
         let (_, path, reply) = self.captures.remove(i);
         let msg = match frame {
@@ -1630,6 +1841,12 @@ impl App for ShellApp {
 
     fn output_added(&mut self, ctx: &mut Ctx<Self>, output: &OutputRef) {
         self.outputs.retain(|o| o.wl != output.wl);
+        if self.overview.as_ref().is_some_and(|o| o.surfaces.iter().any(|(_, n)| *n == output.name)) {
+            self.overview_toggle(ctx);
+        }
+        if self.switcher.as_ref().is_some_and(|s| s.output == output.name) {
+            self.close_switcher(ctx);
+        }
         self.outputs.push(output.clone());
         if !self.cfg.bar.on_output(&output.name) {
             return;
@@ -1664,6 +1881,22 @@ impl App for ShellApp {
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
         let anim = self.anim();
+        let ov_out = self.overview.as_ref().and_then(|o| o.surfaces.iter().find(|(s, _)| *s == id).map(|(_, n)| n.clone()));
+        let sw = self.switcher.as_ref().filter(|s| s.surface == id).map(|s| s.output.clone());
+        if let Some(out) = ov_out.or(sw) {
+            let Some(mon) = self.view.monitors.iter().find(|m| m.name == out) else { return };
+            let wp = self.wallpaper.clone().flatten();
+            let p = crate::overview::WsPaint { view: &self.view, thumbs: &self.thumbs, wallpaper: wp.as_ref(), theme: &self.cfg.theme };
+            match &self.switcher {
+                Some(s) if s.surface == id => crate::switcher::paint(s, canvas, text, &p, mon, &self.cfg),
+                _ => {
+                    let pointer = self.overview.as_ref().and_then(|o| o.pointer).filter(|(s, _)| *s == id).map(|(_, p)| p);
+                    let focused_ws = self.view.monitors.iter().find(|m| m.focused).map(|m| m.active_workspace.id);
+                    crate::overview::paint(canvas, text, &p, mon, &self.cfg, pointer, focused_ws);
+                }
+            }
+            return;
+        }
         if let Some(s) = self.stack.as_ref().filter(|s| s.surface == id) {
             canvas.clear(ui::Color::rgba(0, 0, 0, 0));
             popup::ui::paint_ops(&s.ops, canvas, text);
@@ -1696,12 +1929,66 @@ impl App for ShellApp {
     }
 
     fn key(&mut self, ctx: &mut Ctx<Self>, ev: KeyEvent) {
+        if self.switcher.as_ref().is_some_and(|s| s.surface == ev.surface) {
+            if !ev.pressed {
+                if matches!(ev.keysym, Keysym::Alt_L | Keysym::Alt_R) && self.switcher.as_ref().is_some_and(|s| s.hold) {
+                    self.switcher_confirm(ctx);
+                }
+                return;
+            }
+            match ev.keysym {
+                Keysym::Escape => self.close_switcher(ctx),
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => self.switcher_confirm(ctx),
+                Keysym::Left | Keysym::Up | Keysym::ISO_Left_Tab => self.switcher_step(ctx, -1, false),
+                Keysym::Tab if ev.mods.shift => self.switcher_step(ctx, -1, false),
+                Keysym::Right | Keysym::Down | Keysym::Tab => self.switcher_step(ctx, 1, false),
+                _ => {}
+            }
+            return;
+        }
+        if self.overview.as_ref().is_some_and(|o| o.surfaces.iter().any(|(s, _)| *s == ev.surface)) {
+            if ev.pressed && ev.keysym == Keysym::Escape {
+                self.overview_toggle(ctx);
+            }
+            return;
+        }
         if self.popup.as_ref().is_some_and(|o| o.surface == ev.surface) {
             self.popup_key(ctx, ev);
         }
     }
 
+    fn modifiers(&mut self, ctx: &mut Ctx<Self>, surface: SurfaceId, mods: ui::Modifiers) {
+        // Alt already up when focus arrives, or released later: switch.
+        if !mods.alt && self.switcher.as_ref().is_some_and(|s| s.surface == surface && s.hold) {
+            self.switcher_confirm(ctx);
+        }
+    }
+
     fn pointer(&mut self, ctx: &mut Ctx<Self>, ev: PointerEvent) {
+        if self.overview.as_ref().is_some_and(|o| o.surfaces.iter().any(|(s, _)| *s == ev.surface)) {
+            match ev.kind {
+                PointerKind::Enter | PointerKind::Motion => {
+                    let old = self.overview.as_ref().and_then(|o| o.pointer).map(|(s, _)| s);
+                    if let Some(o) = self.overview.as_mut() {
+                        o.pointer = Some((ev.surface, ev.pos));
+                    }
+                    if let Some(s) = old.filter(|s| *s != ev.surface) {
+                        ctx.redraw(s);
+                    }
+                    ctx.redraw(ev.surface);
+                }
+                PointerKind::Press(ui::button::LEFT) => self.overview_click(ctx, ev.surface, ev.pos),
+                PointerKind::Press(_) => self.overview_toggle(ctx),
+                _ => {}
+            }
+            return;
+        }
+        if self.switcher.as_ref().is_some_and(|s| s.surface == ev.surface) {
+            if matches!(ev.kind, PointerKind::Press(_)) {
+                self.switcher_confirm(ctx);
+            }
+            return;
+        }
         if self.stack.as_ref().is_some_and(|s| s.surface == ev.surface) {
             return self.stack_pointer(ctx, ev);
         }

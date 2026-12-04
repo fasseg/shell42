@@ -124,6 +124,8 @@ pub trait App: Sized + 'static {
     fn key(&mut self, _ctx: &mut Ctx<Self>, _ev: KeyEvent) {}
     /// Keyboard focus moved to `Some(surface)` or away from all our surfaces.
     fn keyboard_focus(&mut self, _ctx: &mut Ctx<Self>, _surface: Option<SurfaceId>) {}
+    /// Modifier state changed while `surface` has keyboard focus.
+    fn modifiers(&mut self, _ctx: &mut Ctx<Self>, _surface: SurfaceId, _mods: Modifiers) {}
     /// Result of `Ctx::capture_window` (`None` = failed).
     fn captured(&mut self, _ctx: &mut Ctx<Self>, _token: u64, _frame: Option<tiny_skia::Pixmap>) {}
 }
@@ -303,6 +305,11 @@ impl<A: App> Ctx<A> {
 
     pub fn keyboard_focus(&self) -> Option<SurfaceId> {
         self.kbd_focus
+    }
+
+    /// Current keyboard modifier state.
+    pub fn modifiers(&self) -> Modifiers {
+        self.mods
     }
 
     pub fn redraw_all(&mut self) {
@@ -692,6 +699,9 @@ impl<A: App> KeyboardHandler for Shell<A> {
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.ctx.mods = m;
+        if let Some(surface) = self.ctx.kbd_focus {
+            self.app.modifiers(&mut self.ctx, surface, m);
+        }
     }
 }
 

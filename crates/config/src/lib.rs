@@ -40,6 +40,44 @@ pub struct Config {
     pub clipboard: Clipboard,
     pub pass: Pass,
     pub notifications: Notifications,
+    pub switcher: Switcher,
+    pub overview: Overview,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Switcher {
+    /// Most recently used order (else by workspace id).
+    pub mru: bool,
+    pub card_min: u32,
+    pub card_max: u32,
+    /// Side card tilt in degrees.
+    pub angle: f32,
+    pub side_scale: f32,
+    pub anim_ms: u64,
+    /// Switch anyway if Alt is never released.
+    pub timeout_s: u64,
+}
+
+impl Default for Switcher {
+    fn default() -> Self {
+        Self { mru: true, card_min: 324, card_max: 648, angle: 35.0, side_scale: 0.85, anim_ms: 350, timeout_s: 5 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overview {
+    pub columns: usize,
+    pub gap: u32,
+    /// Image path, `auto` (hyprpaper.conf) or empty for none.
+    pub wallpaper: String,
+}
+
+impl Default for Overview {
+    fn default() -> Self {
+        Self { columns: 4, gap: 24, wallpaper: "auto".into() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

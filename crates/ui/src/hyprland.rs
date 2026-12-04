@@ -142,7 +142,13 @@ fn read_pixels<A: App>(shell: &mut Shell<A>, i: usize) -> Option<Pixmap> {
 fn finish<A: App>(shell: &mut Shell<A>, i: usize, pix: Option<Pixmap>) {
     let c = shell.ctx.captures.remove(i);
     c.frame.destroy();
-    shell.app.captured(&mut shell.ctx, c.token, pix);
+    let token = c.token;
+    drop(c);
+    // Full-size frames are large: release the pool once nothing is in flight.
+    if shell.ctx.captures.is_empty() {
+        shell.ctx.capture_pool = None;
+    }
+    shell.app.captured(&mut shell.ctx, token, pix);
 }
 
 impl PendingCapture {

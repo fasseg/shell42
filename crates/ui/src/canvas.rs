@@ -1,7 +1,7 @@
 use crate::geom::Rect;
 use crate::text::{TextEngine, TextLayout};
 use config::Color;
-use tiny_skia::{FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Transform};
+use tiny_skia::{FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, PixmapPaint, SpreadMode, Transform};
 
 /// Per-corner radii: top-left, top-right, bottom-right, bottom-left.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -103,9 +103,21 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn stroke_rrect(&mut self, r: Rect, k: Corners, width: f32, c: Color) {
+        self.stroke_rrect_transformed(r, k, width, c, Transform::identity());
+    }
+
+    /// `fill_rrect` with `t` (logical) applied before the canvas offset/scale.
+    pub fn fill_rrect_transformed(&mut self, r: Rect, k: Corners, c: Color, t: Transform) {
+        if let Some(path) = rrect_path(r, k) {
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t().pre_concat(t), None);
+        }
+    }
+
+    /// `stroke_rrect` with `t` (logical) applied before the canvas offset/scale.
+    pub fn stroke_rrect_transformed(&mut self, r: Rect, k: Corners, width: f32, c: Color, t: Transform) {
         if let Some(path) = rrect_path(r.inset(width / 2.0, width / 2.0), k) {
             let stroke = tiny_skia::Stroke { width, ..Default::default() };
-            self.pm.stroke_path(&path, &paint(c), &stroke, self.t(), None);
+            self.pm.stroke_path(&path, &paint(c), &stroke, self.t().pre_concat(t), None);
         }
     }
 
@@ -133,6 +145,27 @@ impl<'a> Canvas<'a> {
         let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
         let t = Transform::from_row(sx, 0.0, 0.0, sy, (r.x + self.off.0) * self.scale, (r.y + self.off.1) * self.scale);
         self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, t, None);
+    }
+
+    /// Draws `pm` scaled into `r`, clipped to corners of `radius`, at `opacity` (bilinear).
+    pub fn pixmap_rounded(&mut self, pm: &Pixmap, r: Rect, radius: f32, opacity: f32) {
+        self.pixmap_transformed(pm, r, radius, opacity, Transform::identity());
+    }
+
+    /// `pixmap_rounded` with `t` (logical) applied to the card before the canvas offset/scale.
+    pub fn pixmap_transformed(&mut self, pm: &Pixmap, r: Rect, radius: f32, opacity: f32, t: Transform) {
+        if pm.width() == 0 || pm.height() == 0 || opacity <= 0.0 {
+            return;
+        }
+        let Some(path) = rrect_path(r, Corners::all(radius)) else { return };
+        // Pattern space: pixmap pixels -> `r` (path space); fill_path appends the paint transform.
+        let pt = Transform::from_row(r.w / pm.width() as f32, 0.0, 0.0, r.h / pm.height() as f32, r.x, r.y);
+        let paint = Paint {
+            shader: Pattern::new(pm.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, opacity, pt),
+            anti_alias: true,
+            ..Default::default()
+        };
+        self.pm.fill_path(&path, &paint, FillRule::Winding, self.t().pre_concat(t), None);
     }
 
     /// Draws a laid-out text block with its top-left at (`x`, `y`).
@@ -212,6 +245,34 @@ mod tests {
         blend(&mut px, 255, 0, 0, 128);
         assert_eq!(px[3], 255);
         assert!(px[0] > 120 && px[2] > 120);
+    }
+
+    #[test]
+    fn pixmap_rounded_clips_corners_and_offsets() {
+        let mut src = Pixmap::new(4, 4).unwrap();
+        src.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        let mut buf = vec![0u8; 40 * 40 * 4];
+        let pm = PixmapMut::from_bytes(&mut buf, 40, 40).unwrap();
+        let mut c = Canvas::new(pm, 2.0);
+        c.set_offset(5.0, 5.0);
+        c.pixmap_rounded(&src, Rect::new(0.0, 0.0, 10.0, 10.0), 4.0, 1.0);
+        let px = |x: usize, y: usize| &buf[(y * 40 + x) * 4..][..4];
+        // Physical card spans 10..30; the corner is cut, the centre is opaque green.
+        assert_eq!(px(10, 10)[3], 0);
+        assert_eq!(px(20, 20), &[0, 255, 0, 255]);
+        assert_eq!(px(9, 20)[3], 0);
+    }
+
+    #[test]
+    fn transformed_applies_before_canvas_scale() {
+        let mut buf = vec![0u8; 20 * 20 * 4];
+        let pm = PixmapMut::from_bytes(&mut buf, 20, 20).unwrap();
+        let mut c = Canvas::new(pm, 2.0);
+        let white = Color::rgba(255, 255, 255, 255);
+        c.fill_rrect_transformed(Rect::new(0.0, 0.0, 2.0, 2.0), Corners::default(), white, Transform::from_translate(5.0, 0.0));
+        // Logical (5..7, 0..2) -> physical (10..14, 0..4).
+        assert_eq!(buf[(20 + 11) * 4 + 3], 255);
+        assert_eq!(buf[(20 + 3) * 4 + 3], 0);
     }
 
     #[test]

@@ -1737,6 +1737,7 @@ dependencies = [
  "config",
  "env_logger",
  "hypr",
+ "libc",
  "log",
  "nucleo-matcher",
  "serde_json",
@@ -2240,6 +2241,8 @@ dependencies = [
  "tiny-skia",
  "wayland-protocols",
  "wayland-protocols-hyprland",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
