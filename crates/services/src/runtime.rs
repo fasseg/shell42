@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{audio, claude, logi, network, power, smetrics, tray};
+use crate::{audio, bluetooth, claude, logi, network, nm_agent, power, profiles, smetrics, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +17,12 @@ pub enum Update {
     Tray(Vec<tray::Item>),
     Audio(audio::AudioState),
     Logi(logi::LogiState),
+    Bluetooth(bluetooth::BtState),
+    /// NetworkManager wants a password.
+    Secret(nm_agent::SecretRequest),
+    /// NetworkManager withdrew a request (close its dialog).
+    SecretDone(u64),
+    Profiles(profiles::Profiles),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -29,6 +35,10 @@ pub struct Services {
     smetrics: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     claude: Arc<claude::Trigger>,
     logi: Arc<tokio::sync::Notify>,
+    bt: tokio::sync::mpsc::UnboundedSender<bluetooth::BtCmd>,
+    net_watch: Arc<network::Watch>,
+    secrets: Arc<nm_agent::Pending>,
+    nm_conn: Arc<tokio::sync::OnceCell<zbus::Connection>>,
 }
 
 impl Services {
@@ -40,12 +50,19 @@ impl Services {
         let claude_on = cfg.claude.enabled && cfg.bar.items.iter().any(|i| i == "claude");
         let smetrics_on = cfg.bar.items.iter().any(|i| i == "smetrics");
         let tray_on = cfg.bar.items.iter().any(|i| i == "tray");
+        let bt_on = cfg.bar.items.iter().any(|i| i == "bluetooth");
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
         let (sm_tx, sm_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (bt_tx, bt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let bt_rx = Arc::new(tokio::sync::Mutex::new(bt_rx));
         let claude_trigger = Arc::new(claude::Trigger::default());
         let ct = claude_trigger.clone();
         let logi_trigger = Arc::new(tokio::sync::Notify::new());
         let lt = logi_trigger.clone();
+        let net_watch = Arc::new(network::Watch::default());
+        let nw = net_watch.clone();
+        let secrets = Arc::new(nm_agent::Pending::default());
+        let sp = secrets.clone();
         let sink: Sink = Arc::new(sink);
         audio::spawn(sink.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -57,8 +74,13 @@ impl Services {
         std::thread::Builder::new().name("services-rt".into()).spawn(move || {
             rt.block_on(async move {
                 tokio::spawn(supervise("upower", sink.clone(), power::run));
-                tokio::spawn(supervise("networkmanager", sink.clone(), network::run));
+                tokio::spawn(supervise("networkmanager", sink.clone(), move |s| network::run(s, nw.clone())));
+                tokio::spawn(supervise("secret-agent", sink.clone(), move |s| nm_agent::run(s, sp.clone())));
+                tokio::spawn(supervise("power-profiles", sink.clone(), profiles::run));
                 tokio::spawn(logi::run(sink.clone(), lt, Duration::from_secs(300)));
+                if bt_on {
+                    tokio::spawn(supervise("bluez", sink.clone(), move |s| bluetooth::run(s, bt_rx.clone())));
+                }
                 if tray_on {
                     tokio::spawn(tray::run(sink.clone(), tray_rx));
                 }
@@ -71,16 +93,37 @@ impl Services {
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger })
+        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, net_watch, secrets, nm_conn: Default::default(), bt: bt_tx })
     }
 
-    /// Brings a connection up/down via `nmcli` (fire and forget).
-    pub fn network(&self, cmd: crate::network::NetCmd) {
+    /// Applies a NetworkManager change over D-Bus (fire and forget).
+    pub fn network(&self, cmd: network::NetCmd) {
+        let cell = self.nm_conn.clone();
         self.rt.spawn(async move {
-            match tokio::process::Command::new("nmcli").args(cmd.args()).kill_on_drop(true).output().await {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => log::warn!("nmcli {cmd:?}: {}", String::from_utf8_lossy(&o.stderr).trim()),
-                Err(e) => log::warn!("nmcli: {e}"),
+            let conn = match cell.get_or_try_init(zbus::Connection::system).await {
+                Ok(c) => c,
+                Err(e) => return log::warn!("network: {e}"),
+            };
+            if let Err(e) = network::exec(conn, cmd.clone()).await {
+                log::warn!("network {cmd:?}: {e}");
+            }
+        });
+    }
+
+    /// Reads access points while `on` (the network popup is open).
+    pub fn network_watch(&self, on: bool) {
+        self.net_watch.set(on);
+    }
+
+    /// Answers a secret request; `None` cancels it.
+    pub fn secret_answer(&self, id: u64, secret: Option<nm_agent::Secret>) {
+        self.secrets.answer(id, secret);
+    }
+
+    pub fn profile(&self, name: String) {
+        self.rt.spawn(async move {
+            if let Err(e) = profiles::set(&name).await {
+                log::warn!("power profile {name}: {e}");
             }
         });
     }
@@ -122,6 +165,11 @@ impl Services {
     /// Re-reads Logi Bolt batteries now.
     pub fn logi_refresh(&self) {
         self.logi.notify_one();
+    }
+
+    /// Queues a BlueZ action; dropped if the bluetooth service is off.
+    pub fn bluetooth(&self, cmd: bluetooth::BtCmd) {
+        let _ = self.bt.send(cmd);
     }
 
     pub fn tray(&self, cmd: tray::TrayCmd) {

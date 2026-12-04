@@ -21,6 +21,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "
 toml = "1.2.3"
 ureq = "3.5.2"
 zbus = { version = "6.6.0", default-features = false, features = ["tokio-multithread", "proxy", "service"] }
+zeroize = "1.9.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"

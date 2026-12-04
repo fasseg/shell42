@@ -17,6 +17,7 @@ use smithay_client_toolkit::{
         },
         protocols::wp::{
             fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+            idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1},
             viewporter::client::{wp_viewport, wp_viewporter},
         },
     },
@@ -143,10 +144,14 @@ struct Surface {
     animate_until: Option<Instant>,
     solid: bool,
     pool: Option<SlotPool>,
+    inhibitor: Option<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        if let Some(i) = self.inhibitor.take() {
+            i.destroy();
+        }
         if let Some(f) = self.fractional.take() {
             f.destroy();
         }
@@ -166,6 +171,7 @@ pub struct Ctx<A: App> {
     pub(crate) shm: Shm,
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
+    idle_mgr: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
     surfaces: Vec<Surface>,
     next_id: u64,
     pub text: TextEngine,
@@ -230,6 +236,7 @@ impl<A: App> Ctx<A> {
             animate_until: None,
             solid: spec.solid,
             pool: None,
+            inhibitor: None,
         });
         id
     }
@@ -252,6 +259,19 @@ impl<A: App> Ctx<A> {
             s.animate_until = Some(s.animate_until.map_or(until, |u| u.max(until)));
             s.dirty = true;
         }
+    }
+
+    /// Inhibits idling while `id` is mapped. False if the compositor lacks the protocol.
+    pub fn set_idle_inhibit(&mut self, id: SurfaceId, on: bool) -> bool {
+        let Some(mgr) = &self.idle_mgr else { return false };
+        let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) else { return false };
+        match (on, s.inhibitor.take()) {
+            (true, Some(i)) => s.inhibitor = Some(i),
+            (true, None) => s.inhibitor = Some(mgr.create_inhibitor(s.layer.wl_surface(), &self.qh, NoEvents)),
+            (false, Some(i)) => i.destroy(),
+            (false, None) => {}
+        }
+        true
     }
 
     pub fn set_keyboard(&mut self, id: SurfaceId, mode: KeyboardMode) {
@@ -354,6 +374,7 @@ pub fn run<A: App>(app: A) -> Result<(), Box<dyn std::error::Error>> {
         shm: Shm::bind(&globals, &qh)?,
         fractional: bind_opt(&globals, &qh),
         viewporter: bind_opt(&globals, &qh),
+        idle_mgr: bind_opt(&globals, &qh),
         surfaces: Vec::new(),
         next_id: 1,
         text: TextEngine::new(),
@@ -687,6 +708,14 @@ impl<A: App> Dispatch2<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV
 
 impl<A: App> Dispatch2<wp_viewporter::WpViewporter, Shell<A>> for NoEvents {
     fn event(&self, _: &mut Shell<A>, _: &wp_viewporter::WpViewporter, _: wp_viewporter::Event, _: &Connection, _: &QueueHandle<Shell<A>>) {}
+}
+
+impl<A: App> Dispatch2<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, Shell<A>> for NoEvents {
+    fn event(&self, _: &mut Shell<A>, _: &zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, _: zwp_idle_inhibit_manager_v1::Event, _: &Connection, _: &QueueHandle<Shell<A>>) {}
+}
+
+impl<A: App> Dispatch2<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1, Shell<A>> for NoEvents {
+    fn event(&self, _: &mut Shell<A>, _: &zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1, _: zwp_idle_inhibitor_v1::Event, _: &Connection, _: &QueueHandle<Shell<A>>) {}
 }
 
 impl<A: App> Dispatch2<wp_viewport::WpViewport, Shell<A>> for NoEvents {

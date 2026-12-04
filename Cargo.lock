@@ -1714,6 +1714,7 @@ dependencies = [
  "toml",
  "ureq",
  "zbus 6.6.0",
+ "zeroize",
 ]
 
 [[package]]

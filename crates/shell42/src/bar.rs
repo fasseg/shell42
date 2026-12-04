@@ -22,6 +22,7 @@ pub enum Action {
     Popup(Kind),
     Tray { address: String, click: TrayClick },
     ToggleMute(AudioTarget),
+    ToggleIdle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,10 @@ pub struct Model<'a> {
     pub smetrics: &'a services::smetrics::Smetrics,
     pub audio: &'a services::audio::AudioState,
     pub logi: &'a services::logi::LogiState,
+    pub bt: &'a services::bluetooth::BtState,
+    pub profiles: &'a services::profiles::Profiles,
+    /// Idle inhibitor active.
+    pub idle: bool,
     pub tray: &'a [services::tray::Item],
     pub apps: &'a [services::apps::App],
     pub icons: &'a IconCache,
@@ -470,6 +475,29 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             if m.net.vpn_active() {
                 let f = Font::new(&m.cfg.general.icon_font, 10.0);
                 pill.segs.push(Seg::Badge(p.text.layout("\u{f0582}", &f), t.green));
+            }
+        }
+        "bluetooth" => {
+            if !m.bt.available {
+                return None;
+            }
+            pill.action = Action::Popup(Kind::Bluetooth);
+            let col = if !m.bt.powered { t.fg_muted } else if m.bt.devices.iter().any(|d| d.connected) { t.blue } else { t.fg };
+            let l = p.icon(m.bt.glyph());
+            pill.segs.push(Seg::Text(l, col));
+        }
+        "idle" => {
+            pill.action = Action::ToggleIdle;
+            pill.right = Some(Action::Popup(Kind::Idle));
+            let (g, col) = if m.idle { ("\u{f0176}", t.cyan) } else { ("\u{f06ca}", t.fg_muted) };
+            let l = p.icon(g);
+            pill.segs.push(Seg::Text(l, col));
+            if m.profiles.available {
+                pill.gap = 8.0;
+                let l = p.icon(services::profiles::Profiles::glyph(&m.profiles.active));
+                pill.segs.push(Seg::Text(l, t.fg));
+                pill.seg_actions.push((Action::ToggleIdle, Some(Action::Popup(Kind::Idle)), None));
+                pill.seg_actions.push((Action::Popup(Kind::Idle), None, None));
             }
         }
         "volume" => {

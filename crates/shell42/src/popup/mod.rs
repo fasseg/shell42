@@ -32,6 +32,11 @@ pub enum Kind {
     /// Rename a window class label.
     LabelEdit { class: String },
     Confirm(Confirm),
+    Bluetooth,
+    /// Keep-awake toggle and power profiles.
+    Idle,
+    /// NetworkManager password prompt.
+    Secret(services::nm_agent::SecretRequest),
 }
 
 impl Kind {
@@ -52,6 +57,8 @@ impl Kind {
             "displays" => Self::Displays,
             "power" => Self::Power,
             "settings" => Self::Settings,
+            "bluetooth" => Self::Bluetooth,
+            "idle" => Self::Idle,
             "logout" => Self::Confirm(Confirm::Logout),
             "reboot" => Self::Confirm(Confirm::Reboot),
             "poweroff" => Self::Confirm(Confirm::Poweroff),
@@ -115,6 +122,17 @@ pub enum PAction {
     Solo(String),
     Lock,
     ReloadConfig,
+    Wifi(bool),
+    Scan,
+    /// Join a network without a saved profile.
+    Join { ssid: String, ap: String },
+    Bt(services::bluetooth::BtCmd),
+    /// Toggle the idle inhibitor.
+    Idle,
+    Profile(String),
+    SecretSubmit,
+    /// Show/hide the typed secret.
+    Reveal,
 }
 
 /// Per-popup mutable state that survives rebuilds.
@@ -127,11 +145,13 @@ pub struct State {
     pub output: String,
     pub category: Option<String>,
     pub expanded: std::collections::HashSet<String>,
+    /// Typed password (secret dialog); wiped on drop.
+    pub secret: services::nm_agent::Secret,
 }
 
 /// Dialogs are centred cards over a dimmed output instead of sliding out of the bar.
 pub fn is_dialog(kind: &Kind) -> bool {
-    matches!(kind, Kind::LabelEdit { .. } | Kind::Confirm(_))
+    matches!(kind, Kind::LabelEdit { .. } | Kind::Confirm(_) | Kind::Secret(_))
 }
 
 pub fn on_path(cmd: &str) -> bool {
@@ -234,7 +254,8 @@ pub fn width(kind: &Kind, st: &State) -> f32 {
         Kind::AppMenu if st.category.is_some() => 540.0,
         Kind::AppMenu => 220.0,
         Kind::Confirm(_) => 300.0,
-        Kind::LabelEdit { .. } => 420.0,
+        Kind::LabelEdit { .. } | Kind::Secret(_) => 420.0,
+        Kind::Bluetooth => 340.0,
         Kind::AppList | Kind::Displays => 340.0,
         Kind::Volume | Kind::Battery => 320.0,
         Kind::Claude | Kind::Temperature => 280.0,
@@ -242,7 +263,8 @@ pub fn width(kind: &Kind, st: &State) -> f32 {
         Kind::Smetrics => 420.0,
         Kind::WindowMenu(_) | Kind::Settings => 240.0,
         Kind::Power => 200.0,
-        Kind::Workspaces | Kind::Network => 300.0,
+        Kind::Workspaces | Kind::Idle => 300.0,
+        Kind::Network => 340.0,
          _ => WIDTH_DEFAULT,
     }
 }

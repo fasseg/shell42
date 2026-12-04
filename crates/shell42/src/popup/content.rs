@@ -33,6 +33,9 @@ pub fn build(kind: &Kind, m: &Model, st: &mut State, u: &mut Ui) {
         Kind::Tray(addr) => tray(m, addr, st, u),
         Kind::LabelEdit { class } => label_edit(class, st, u),
         Kind::Confirm(c) => confirm(*c, u),
+        Kind::Bluetooth => bluetooth(m, u),
+        Kind::Idle => idle(m, u),
+        Kind::Secret(r) => secret(r, st, u),
     }
 }
 
@@ -517,56 +520,100 @@ fn volume(m: &Model, u: &mut Ui) {
 
 // ---------------------------------------------------------------- network
 
+const SWITCH_ON: &str = "\u{f0521}";
+const SWITCH_OFF: &str = "\u{f0522}";
+
+/// Clickable 40 px row: icon, name, optional detail, state text right. Returns hover.
+#[allow(clippy::too_many_arguments)]
+fn status_row(u: &mut Ui, icon: &str, name: &str, detail: Option<&str>, state: &str, on: bool, action: PAction, right: Option<PAction>) {
+    let t = u.t;
+    let r = Rect::new(u.pad - 4.0, u.y, u.inner() + 8.0, 40.0);
+    if u.hit(r, action, right, true) {
+        u.rect(r, Corners::all(6.0), super::ui::HOVER);
+    }
+    let accent = if on { t.cyan } else { t.muted };
+    let f = u.icon.clone();
+    let il = u.lay(icon, &f);
+    u.text_at(il.clone(), r.x + 10.0, r.y + (40.0 - il.height) / 2.0, accent);
+    let bf = u.small.clone().bold();
+    let sl = u.lay(state, &bf);
+    let sx = r.right() - 10.0 - sl.width;
+    u.text_at(sl.clone(), sx, r.y + (40.0 - sl.height) / 2.0, accent);
+    let mut right_x = sx - 8.0;
+    if let Some(d) = detail.filter(|d| !d.is_empty()) {
+        let sf = u.small.clone();
+        let dl = u.lay(d, &sf);
+        right_x -= dl.width;
+        u.text_at(dl.clone(), right_x, r.y + (40.0 - dl.height) / 2.0, t.muted);
+        right_x -= 8.0;
+    }
+    let ff = u.font.clone();
+    let nl = u.lay(name, &ff);
+    let x = r.x + 38.0;
+    let clip = Rect::new(x, r.y, (right_x - x).max(0.0), r.h);
+    u.ops.push(Op::Text(nl.clone(), x, r.y + (40.0 - nl.height) / 2.0, if on { t.fg } else { t.muted }, clip));
+    u.y += 42.0;
+}
+
+/// Section header with a switch on the right.
+fn switch_header(u: &mut Ui, title: &str, on: bool, action: PAction) {
+    let t = u.t;
+    let f = u.bold.clone();
+    let l = u.lay(title, &f);
+    let r = Rect::new(u.pad - 4.0, u.y - 4.0, u.inner() + 8.0, l.height + 8.0);
+    if u.hit(r, action, None, true) {
+        u.rect(r, Corners::all(6.0), super::ui::HOVER);
+    }
+    u.text_at(l.clone(), u.pad, u.y, HEAD);
+    let fi = u.icon.clone();
+    let sl = u.lay(if on { SWITCH_ON } else { SWITCH_OFF }, &fi);
+    u.text_at(sl.clone(), r.right() - 6.0 - sl.width, u.y + (l.height - sl.height) / 2.0, if on { t.cyan } else { t.muted });
+    u.y += l.height + 10.0;
+}
+
 fn network(m: &Model, u: &mut Ui) {
     let t = u.t;
     let n = m.net;
     u.pad = 10.0;
     u.y = 10.0;
-    header(u, "Connections");
-    if n.saved.is_empty() {
-        u.label("No connections", t.muted);
-    }
-    let row = |u: &mut Ui, c: &services::network::SavedConn| {
+    let state = |c: &services::network::SavedConn| {
         let act = n.active_by_uuid(&c.uuid);
-        let on = act.is_some_and(|a| a.state == 2);
-        let busy = act.is_some_and(|a| a.state == 1);
-        let icon = if c.is_vpn() {
-            "\u{f0582}"
-        } else if c.kind.contains("wireless") {
-            "\u{f0928}"
-        } else {
-            "\u{f0200}"
-        };
-        let r = Rect::new(u.pad - 4.0, u.y, u.inner() + 8.0, 40.0);
-        let hov = u.hit(r, PAction::NetToggle { uuid: c.uuid.clone(), up: !on }, None, true);
-        if hov {
-            u.rect(r, Corners::all(6.0), super::ui::HOVER);
-        }
-        let f = u.icon.clone();
-        let il = u.lay(icon, &f);
-        u.text_at(il.clone(), r.x + 10.0, r.y + (40.0 - il.height) / 2.0, if on { t.cyan } else { t.muted });
-        let state = if busy { "…" } else if on { "ON" } else { "OFF" };
-        let bf = u.small.clone().bold();
-        let sl = u.lay(state, &bf);
-        let sx = r.right() - 10.0 - sl.width;
-        u.text_at(sl.clone(), sx, r.y + (40.0 - sl.height) / 2.0, if on { t.cyan } else { t.muted });
-        let mut right = sx - 8.0;
-        if let Some(dev) = act.map(|a| a.device.as_str()).filter(|d| on && !d.is_empty()) {
-            let sf = u.small.clone();
-            let dl = u.lay(dev, &sf);
-            right -= dl.width;
-            u.text_at(dl.clone(), right, r.y + (40.0 - dl.height) / 2.0, t.muted);
-            right -= 8.0;
-        }
-        let ff = u.font.clone();
-        let nl = u.lay(&c.id, &ff);
-        let x = r.x + 38.0;
-        let clip = Rect::new(x, r.y, (right - x).max(0.0), r.h);
-        u.ops.push(Op::Text(nl.clone(), x, r.y + (40.0 - nl.height) / 2.0, if on { t.fg } else { t.muted }, clip));
-        u.y += 42.0;
+        (act.is_some_and(|a| a.state == 2), act.is_some_and(|a| a.state == 1), act.map(|a| a.device.clone()).unwrap_or_default())
     };
-    for c in n.saved.iter().filter(|c| !c.is_vpn()) {
-        row(u, c);
+    let row = |u: &mut Ui, c: &services::network::SavedConn| {
+        let (on, busy, dev) = state(c);
+        let icon = if c.is_vpn() { "\u{f0582}" } else if c.kind.contains("wireless") { "\u{f0928}" } else { "\u{f0200}" };
+        let label = if busy { "…" } else if on { "ON" } else { "OFF" };
+        status_row(u, icon, &c.id, on.then_some(dev.as_str()), label, on, PAction::NetToggle { uuid: c.uuid.clone(), up: !on }, None);
+    };
+    if !n.wifi_device.is_empty() {
+        switch_header(u, "Wi-Fi", n.wifi_enabled, PAction::Wifi(!n.wifi_enabled));
+        if n.wifi_enabled {
+            if n.aps.is_empty() {
+                u.small("Scanning…", t.muted);
+            }
+            for ap in n.aps.iter().take(12) {
+                let saved = n.saved_wifi(&ap.ssid);
+                let busy = saved.is_some_and(|c| n.active_by_uuid(&c.uuid).is_some_and(|a| a.state == 1));
+                let (label, action) = match saved {
+                    Some(c) if ap.active => ("ON", PAction::NetToggle { uuid: c.uuid.clone(), up: false }),
+                    Some(c) => (if busy { "…" } else { "Saved" }, PAction::NetToggle { uuid: c.uuid.clone(), up: true }),
+                    None if ap.enterprise => ("802.1X", PAction::None),
+                    None => ("", PAction::Join { ssid: ap.ssid.clone(), ap: ap.path.clone() }),
+                };
+                let band = if ap.freq >= 5900 { "6G" } else if ap.freq >= 4900 { "5G" } else { "" };
+                status_row(u, ap.glyph(), &ap.ssid, Some(band), label, ap.active, action, None);
+            }
+            u.row(Some(("\u{f0450}", t.fg)), "Rescan", None, PAction::Scan, false);
+        }
+        u.sep();
+    }
+    let wired: Vec<_> = n.saved.iter().filter(|c| !c.is_vpn() && !c.kind.contains("wireless")).collect();
+    if !wired.is_empty() {
+        header(u, "Connections");
+        for c in wired {
+            row(u, c);
+        }
     }
     let vpns: Vec<_> = n.saved.iter().filter(|c| c.is_vpn()).collect();
     if !vpns.is_empty() {
@@ -576,6 +623,105 @@ fn network(m: &Model, u: &mut Ui) {
             row(u, c);
         }
     }
+}
+
+fn bt_icon(icon: &str) -> &'static str {
+    match icon {
+        i if i.starts_with("audio-head") => "\u{f02cb}",
+        i if i.starts_with("audio") => "\u{f04c3}",
+        "input-mouse" => "\u{f037d}",
+        "input-keyboard" => "\u{f030c}",
+        "input-gaming" => "\u{f0297}",
+        i if i.starts_with("phone") => "\u{f011c}",
+        "computer" => "\u{f0322}",
+        _ => "\u{f00af}",
+    }
+}
+
+fn bluetooth(m: &Model, u: &mut Ui) {
+    use services::bluetooth::BtCmd;
+    let t = u.t;
+    let b = m.bt;
+    u.pad = 10.0;
+    u.y = 10.0;
+    switch_header(u, "Bluetooth", b.powered, PAction::Bt(BtCmd::Power(!b.powered)));
+    if !b.available {
+        u.label("No adapter", t.muted);
+        return;
+    }
+    if !b.powered {
+        return;
+    }
+    let paired: Vec<_> = b.devices.iter().filter(|d| d.paired).collect();
+    if paired.is_empty() {
+        u.small("No paired devices", t.muted);
+    }
+    for d in paired {
+        let bat = d.battery.map(|p| format!("{p}%"));
+        let action = PAction::Bt(if d.connected { BtCmd::Disconnect(d.path.clone()) } else { BtCmd::Connect(d.path.clone()) });
+        let label = if d.connected { "ON" } else { "OFF" };
+        status_row(u, bt_icon(&d.icon), &d.name, bat.as_deref(), label, d.connected, action, Some(PAction::Bt(BtCmd::Remove(d.path.clone()))));
+    }
+    u.sep();
+    let (g, label) = if b.discovering { ("\u{f04db}", "Stop searching") } else { ("\u{f0349}", "Search for devices") };
+    u.row(Some((g, t.fg)), label, None, PAction::Bt(BtCmd::Discover(!b.discovering)), false);
+    if b.discovering {
+        for d in b.devices.iter().filter(|d| !d.paired) {
+            status_row(u, bt_icon(&d.icon), &d.name, None, "Pair", false, PAction::Bt(BtCmd::Pair(d.path.clone())), None);
+        }
+    }
+    u.small("Right-click a device to forget it.", t.muted);
+}
+
+fn idle(m: &Model, u: &mut Ui) {
+    let t = u.t;
+    u.pad = 10.0;
+    u.y = 10.0;
+    switch_header(u, "Keep awake", m.idle, PAction::Idle);
+    u.small("Blocks screen blanking and locking.", t.muted);
+    let p = m.profiles;
+    if p.available {
+        u.sep();
+        header(u, "Power profile");
+        for name in &p.profiles {
+            let on = *name == p.active;
+            let g = services::profiles::Profiles::glyph(name);
+            u.row(Some((g, if on { t.cyan } else { t.fg })), name, on.then_some((CHECK, t.cyan)), PAction::Profile(name.clone()), on);
+        }
+    }
+}
+
+fn secret(r: &services::nm_agent::SecretRequest, st: &State, u: &mut Ui) {
+    use services::nm_agent::SecretKind;
+    let t = u.t;
+    u.pad = 20.0;
+    u.y = 20.0;
+    let title = match r.kind {
+        SecretKind::Vpn => "VPN password",
+        SecretKind::Wifi => "Wi-Fi password",
+        SecretKind::Eap => "Network login",
+    };
+    let bf = u.bold.clone().sized(15.0);
+    let l = u.lay(title, &bf);
+    let h = l.height;
+    u.text_at(l, u.pad, u.y, t.fg);
+    u.y += h + 8.0;
+    u.label(&r.name, t.cyan);
+    if r.retry {
+        u.small("Authentication failed — check the password.", t.red);
+    }
+    u.y += 4.0;
+    let reveal = st.expanded.contains("reveal");
+    let shown = services::nm_agent::Zeroizing::new(if reveal { st.secret.to_string() } else { "•".repeat(st.secret.chars().count()) });
+    let y = u.y;
+    u.input(&shown, "Password");
+    let eye = if reveal { "\u{f0209}" } else { "\u{f0208}" };
+    let x = u.pad + u.inner() - 30.0;
+    u.glyph_button(x, y + 9.0, eye, t.muted, t.fg, PAction::Reveal);
+    u.small("Sent to NetworkManager only; stored per its settings.", t.muted);
+    u.y += 6.0;
+    u.buttons(&[("Cancel", PAction::Close, t.fg, None), ("Connect", PAction::SecretSubmit, t.blue, None)]);
+    u.y += 6.0;
 }
 
 // ---------------------------------------------------------------- battery

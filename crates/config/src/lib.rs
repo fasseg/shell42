@@ -42,11 +42,13 @@ pub struct Config {
 pub struct Power {
     /// Screen locker command.
     pub lock: String,
+    /// Idle inhibitor ("caffeine") state at startup.
+    pub idle_inhibit_default: bool,
 }
 
 impl Default for Power {
     fn default() -> Self {
-        Self { lock: "hyprlock".into() }
+        Self { lock: "hyprlock".into(), idle_inhibit_default: false }
     }
 }
 

@@ -29,6 +29,9 @@ macro_rules! model {
             smetrics: &$s.smetrics,
             audio: &$s.audio,
             logi: &$s.logi,
+            bt: &$s.bt,
+            profiles: &$s.profiles,
+            idle: $s.idle,
             tray: &$s.tray,
             apps: &$s.apps,
             icons: &$s.icons,
@@ -70,6 +73,12 @@ pub struct ShellApp {
     smetrics: services::smetrics::Smetrics,
     audio: services::audio::AudioState,
     logi: services::logi::LogiState,
+    bt: services::bluetooth::BtState,
+    profiles: services::profiles::Profiles,
+    /// Idle inhibitor on (held by the first bar's surface).
+    idle: bool,
+    /// Secret prompts waiting behind the open one.
+    secrets: std::collections::VecDeque<services::nm_agent::SecretRequest>,
     tray: Vec<services::tray::Item>,
     apps: Vec<services::apps::App>,
     icons: bar::IconCache,
@@ -102,6 +111,10 @@ impl ShellApp {
             smetrics: Default::default(),
             audio: Default::default(),
             logi: Default::default(),
+            bt: Default::default(),
+            profiles: Default::default(),
+            idle: cfg.power.idle_inhibit_default,
+            secrets: Default::default(),
             tray: Vec::new(),
             apps: Vec::new(),
             icons: Default::default(),
@@ -165,6 +178,20 @@ impl ShellApp {
                     services::Update::Tray(t) => self.tray = t,
                     services::Update::Audio(a) => self.audio = a,
                     services::Update::Logi(l) => self.logi = l,
+                    services::Update::Bluetooth(b) => self.bt = b,
+                    services::Update::Profiles(p) => self.profiles = p,
+                    services::Update::Secret(r) => {
+                        self.secrets.push_back(r);
+                        self.next_secret(ctx);
+                        return;
+                    }
+                    services::Update::SecretDone(id) => {
+                        self.secrets.retain(|r| r.id != id);
+                        if self.popup.as_ref().is_some_and(|o| matches!(&o.kind, Kind::Secret(r) if r.id == id)) {
+                            self.destroy_popup(ctx);
+                        }
+                        return;
+                    }
                 }
                 self.redraw_bars(ctx);
                 self.refresh_popup(ctx);
@@ -199,6 +226,16 @@ impl ShellApp {
                 ctx.exit();
                 "ok".into()
             }
+            ["idle", rest @ ..] => {
+                let on = match rest {
+                    ["on"] => true,
+                    ["off"] => false,
+                    [] | ["toggle"] => !self.idle,
+                    _ => return "error: usage: idle [on|off|toggle]".into(),
+                };
+                self.set_idle(ctx, on);
+                (if on { "on" } else { "off" }).into()
+            }
             ["popup", "close"] => {
                 self.close_popup(ctx);
                 "ok".into()
@@ -209,7 +246,8 @@ impl ShellApp {
                 let Some(bi) = self.bars.iter().position(|b| Some(&b.output.name) == output.as_ref()).or(if self.bars.is_empty() { None } else { Some(0) }) else {
                     return "error: no bar".into();
                 };
-                let anchor = self.bars[bi].hits.iter().find(|h| h.action == Action::Popup(kind.clone())).map(|h| h.pill);
+                let want = Action::Popup(kind.clone());
+                let anchor = self.bars[bi].hits.iter().find(|h| h.action == want || h.right.as_ref() == Some(&want)).map(|h| h.pill);
                 let anchor = anchor.unwrap_or_else(|| Rect::new(0.0, 8.0, 36.0, 36.0));
                 self.toggle_popup(ctx, bi, kind, anchor);
                 "ok".into()
@@ -330,6 +368,10 @@ impl ShellApp {
             Action::FocusWorkspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
             Action::Popup(kind) => {
                 self.toggle_popup(ctx, bar, kind.clone(), anchor);
+                Ok(())
+            }
+            Action::ToggleIdle => {
+                self.set_idle(ctx, !self.idle);
                 Ok(())
             }
             Action::ToggleMute(target) => {
@@ -498,6 +540,12 @@ impl ShellApp {
                     s.logi_refresh();
                 }
             }
+            Kind::Network => {
+                if let Some(s) = &self._services {
+                    s.network_watch(true);
+                    s.network(NetCmd::Scan);
+                }
+            }
             _ => {}
         }
         let m = model!(self, None);
@@ -534,7 +582,46 @@ impl ShellApp {
             ctx.destroy(o.surface);
             ctx.destroy(o.shield);
             ctx.redraw(o.bar);
+            if let Some(s) = &self._services {
+                match &o.kind {
+                    Kind::Network => s.network_watch(false),
+                    // No-op if already answered.
+                    Kind::Secret(r) => {
+                        s.secret_answer(r.id, None);
+                        // Next prompt once this call stack is done.
+                        let _ = ctx.loop_handle().insert_source(Timer::immediate(), |_, _, shell| {
+                            shell.app.next_secret(&mut shell.ctx);
+                            TimeoutAction::Drop
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+
+    /// Shows the oldest queued secret prompt unless one is already up.
+    fn next_secret(&mut self, ctx: &mut Ctx<Self>) {
+        if self.popup.as_ref().is_some_and(|o| matches!(o.kind, Kind::Secret(_))) || self.bars.is_empty() {
+            return;
+        }
+        let Some(r) = self.secrets.pop_front() else { return };
+        let focused = self.view.monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
+        let bi = self.bars.iter().position(|b| Some(&b.output.name) == focused.as_ref()).unwrap_or(0);
+        self.open_popup(ctx, bi, Kind::Secret(r), Rect::new(0.0, 0.0, 1.0, 1.0));
+    }
+
+    /// The inhibitor lives on the first bar; re-applied when bars change.
+    fn set_idle(&mut self, ctx: &mut Ctx<Self>, on: bool) {
+        self.idle = on;
+        for (i, b) in self.bars.iter().enumerate() {
+            if !ctx.set_idle_inhibit(b.surface, on && i == 0) && on {
+                log::warn!("idle inhibit unavailable");
+                break;
+            }
+        }
+        self.redraw_bars(ctx);
+        self.refresh_popup(ctx);
     }
 
     /// Rebuilds the open popup's content (state changed) and resizes it if needed.
@@ -597,7 +684,8 @@ impl ShellApp {
         if !ev.pressed || o.closing.is_some() {
             return;
         }
-        let editing = matches!(o.kind, Kind::LabelEdit { .. });
+        let editing = matches!(o.kind, Kind::LabelEdit { .. } | Kind::Secret(_));
+        let secret = matches!(o.kind, Kind::Secret(_));
         let focus = o.focusables();
         let step = |o: &mut popup::Open, d: i32| {
             if focus.is_empty() {
@@ -622,7 +710,9 @@ impl ShellApp {
             Keysym::Tab => step(o, if ev.mods.shift { -1 } else { 1 }),
             Keysym::ISO_Left_Tab => step(o, -1),
             Keysym::Return | Keysym::KP_Enter => {
-                let action = if editing {
+                let action = if secret {
+                    Some(PAction::SecretSubmit)
+                } else if editing {
                     Some(PAction::LabelSave)
                 } else {
                     o.sel.and_then(|s| focus.get(s)).map(|&i| o.hits[i].action.clone())
@@ -633,11 +723,19 @@ impl ShellApp {
                 return;
             }
             Keysym::BackSpace if editing => {
-                o.st.input.pop();
+                if secret {
+                    o.st.secret.pop();
+                } else {
+                    o.st.input.pop();
+                }
             }
             _ if editing => {
                 if let Some(t) = ev.utf8.filter(|t| !t.chars().any(char::is_control)) {
-                    o.st.input.push_str(&t);
+                    if secret {
+                        o.st.secret.push_str(&t);
+                    } else {
+                        o.st.input.push_str(&t);
+                    }
                 }
             }
             _ => return,
@@ -816,6 +914,64 @@ impl ShellApp {
                 self.close_popup(ctx);
                 self.hypr.exec(&self.cfg.power.lock)
             }
+            PAction::Wifi(on) => {
+                if let Some(s) = svc {
+                    s.network(NetCmd::Wifi(*on));
+                }
+                Ok(())
+            }
+            PAction::Scan => {
+                if let Some(s) = svc {
+                    s.network(NetCmd::Scan);
+                }
+                Ok(())
+            }
+            PAction::Join { ssid, ap } => {
+                if let Some(s) = svc {
+                    s.network(NetCmd::Join { ssid: ssid.clone(), ap: ap.clone() });
+                }
+                Ok(())
+            }
+            PAction::Bt(cmd) => {
+                if let Some(s) = svc {
+                    s.bluetooth(cmd.clone());
+                }
+                Ok(())
+            }
+            PAction::Idle => {
+                self.set_idle(ctx, !self.idle);
+                Ok(())
+            }
+            PAction::Profile(name) => {
+                if let Some(s) = svc
+                    && self.profiles.profiles.contains(name)
+                {
+                    s.profile(name.clone());
+                }
+                Ok(())
+            }
+            PAction::Reveal => {
+                if let Some(o) = self.popup.as_mut()
+                    && !o.st.expanded.remove("reveal")
+                {
+                    o.st.expanded.insert("reveal".into());
+                }
+                self.refresh_popup(ctx);
+                Ok(())
+            }
+            PAction::SecretSubmit => {
+                if let Some(o) = self.popup.as_mut()
+                    && let Kind::Secret(r) = &o.kind
+                    && !o.st.secret.is_empty()
+                {
+                    let secret = std::mem::take(&mut o.st.secret);
+                    if let Some(s) = svc {
+                        s.secret_answer(r.id, Some(secret));
+                    }
+                    self.close_popup(ctx);
+                }
+                Ok(())
+            }
             PAction::ReloadConfig => {
                 self.reload(ctx);
                 Ok(())
@@ -912,6 +1068,9 @@ impl App for ShellApp {
         }
         let surface = ctx.create_layer(output, &bar::layer_spec(&self.cfg));
         self.bars.push(BarState::new(surface, output.clone()));
+        if self.idle {
+            self.set_idle(ctx, true);
+        }
     }
 
     fn output_removed(&mut self, ctx: &mut Ctx<Self>, output: &OutputRef) {
@@ -919,6 +1078,9 @@ impl App for ShellApp {
             self.destroy_popup(ctx);
         }
         self.bars.retain(|b| b.output.wl != output.wl);
+        if self.idle {
+            self.set_idle(ctx, true);
+        }
     }
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
