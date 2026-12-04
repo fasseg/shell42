@@ -23,6 +23,13 @@ pub enum Action {
     /// Context menu for a workspace's first window (M2).
     WindowMenu(i64),
     Tray { address: String, click: TrayClick },
+    ToggleMute(AudioTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioTarget {
+    Sink,
+    Source,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +58,8 @@ pub struct Hit {
     pub middle: Option<Action>,
     /// Workspace this region belongs to (window buttons), for right-click/scroll.
     pub workspace: Option<i64>,
+    /// Scrolling here changes this device's volume.
+    pub audio: Option<AudioTarget>,
 }
 
 impl BarState {
@@ -80,6 +89,7 @@ pub struct Model<'a> {
     pub net: &'a NetState,
     pub claude: &'a services::claude::Usage,
     pub smetrics: &'a services::smetrics::Smetrics,
+    pub audio: &'a services::audio::AudioState,
     pub tray: &'a [services::tray::Item],
     pub icons: &'a IconCache,
     pub icon_theme: Option<&'a str>,
@@ -136,12 +146,14 @@ struct Pill {
     right: Option<Action>,
     /// Per-segment hits (tray icons): (left, right, middle) for each segment.
     seg_actions: Vec<(Action, Option<Action>, Option<Action>)>,
+    /// Scroll targets, parallel to `seg_actions`.
+    seg_audio: Vec<Option<AudioTarget>>,
     gap: f32,
 }
 
 impl Pill {
     fn new(action: Action) -> Self {
-        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), gap: 0.0 }
+        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), seg_audio: Vec::new(), gap: 0.0 }
     }
 
     fn content(&self) -> f32 {
@@ -289,12 +301,21 @@ fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::T
         true => bar.hovered == Some(first),
         false => bar.hovered.is_some_and(|h| h >= first && h < first + pill.seg_actions.len()),
     };
-    let (r, segs) = p.pill(pill, x, t.bg, t.radius, hovered);
+    let (r, mut segs) = p.pill(pill, x, t.bg, t.radius, hovered);
     if pill.seg_actions.is_empty() {
-        bar.hits.push(Hit { rect: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None });
+        bar.hits.push(Hit { rect: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None });
     } else {
-        for (sr, (l, rt, mid)) in segs.into_iter().zip(&pill.seg_actions) {
-            bar.hits.push(Hit { rect: sr, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None });
+        // Outer segments own the pill's padding, so the whole pill is clickable.
+        if let Some(f) = segs.first_mut() {
+            f.w += f.x - r.x;
+            f.x = r.x;
+        }
+        if let Some(l) = segs.last_mut() {
+            l.w = r.right() - l.x;
+        }
+        for (i, (sr, (l, rt, mid))) in segs.into_iter().zip(&pill.seg_actions).enumerate() {
+            let audio = pill.seg_audio.get(i).copied().flatten();
+            bar.hits.push(Hit { rect: sr, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio });
         }
     }
     r
@@ -387,6 +408,26 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 let f = Font::new(&m.cfg.general.icon_font, 10.0);
                 pill.segs.push(Seg::Badge(p.text.layout("\u{f0582}", &f), t.green));
             }
+        }
+        "volume" => {
+            let a = m.audio;
+            if !a.available {
+                return None;
+            }
+            pill.gap = 12.0;
+            let mut seg = |pill: &mut Pill, node: Option<&services::audio::Node>, on: &str, off: &str, target| {
+                let (txt, col) = match node {
+                    Some(n) if n.mute => (format!("{off} {:.0}%", n.volume * 100.0), t.fg_muted),
+                    Some(n) => (format!("{on} {:.0}%", n.volume * 100.0), t.fg),
+                    None => (off.to_owned(), t.fg_muted),
+                };
+                pill.segs.push(p.text_seg(&txt, col));
+                pill.seg_actions.push((Action::Popup("volume"), None, Some(Action::ToggleMute(target))));
+                pill.seg_audio.push(Some(target));
+            };
+            seg(&mut pill, a.sink(), "\u{f057e} ", "\u{f075f} ", AudioTarget::Sink);
+            seg(&mut pill, a.source(), "\u{f036c}", "\u{f036d}", AudioTarget::Source);
+            pill.min_content = p.layout("\u{f057e}  888%").width + p.layout("\u{f036c} 888%").width + pill.gap;
         }
         "battery" => {
             let b = m.power.laptop.as_ref()?;
@@ -536,6 +577,7 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
             right: first.is_some().then_some(Action::WindowMenu(wsp.id)),
             middle: None,
             workspace: Some(wsp.id),
+            audio: None,
         });
         x += bw + BUTTON_GAP;
     }

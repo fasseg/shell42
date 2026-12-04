@@ -31,6 +31,22 @@ pub struct Config {
     pub temperature: Temperature,
     pub battery: BatteryCfg,
     pub claude: Claude,
+    pub volume: Volume,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Volume {
+    /// Percent points per scroll step on the volume pill.
+    pub scroll_step: u32,
+    /// Upper limit when scrolling, in percent (>100 allows boost).
+    pub max: u32,
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self { scroll_step: 5, max: 100 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

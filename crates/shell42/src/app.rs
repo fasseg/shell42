@@ -1,4 +1,5 @@
-use crate::bar::{self, Action, BarState, TrayClick};
+use crate::bar::{self, Action, AudioTarget, BarState, TrayClick};
+use services::audio::AudioCmd;
 use services::tray::TrayCmd;
 use crate::control;
 use config::Config;
@@ -42,6 +43,7 @@ pub struct ShellApp {
     net: services::network::NetState,
     claude: services::claude::Usage,
     smetrics: services::smetrics::Smetrics,
+    audio: services::audio::AudioState,
     tray: Vec<services::tray::Item>,
     icons: bar::IconCache,
     _services: Option<services::Services>,
@@ -68,6 +70,7 @@ impl ShellApp {
             net: Default::default(),
             claude: Default::default(),
             smetrics: Default::default(),
+            audio: Default::default(),
             tray: Vec::new(),
             icons: Default::default(),
             _services: None,
@@ -124,6 +127,7 @@ impl ShellApp {
                     services::Update::Claude(c) => self.claude = c,
                     services::Update::Smetrics(s) => self.smetrics = s,
                     services::Update::Tray(t) => self.tray = t,
+                    services::Update::Audio(a) => self.audio = a,
                 }
                 self.redraw_bars(ctx);
             }
@@ -257,6 +261,13 @@ impl ShellApp {
         });
     }
 
+    fn audio_node(&self, target: AudioTarget) -> Option<&services::audio::Node> {
+        match target {
+            AudioTarget::Sink => self.audio.sink(),
+            AudioTarget::Source => self.audio.source(),
+        }
+    }
+
     /// `at` = screen coordinates of the click (hint for tray items).
     fn act(&mut self, action: &Action, at: (i32, i32)) {
         let res = match action {
@@ -267,6 +278,12 @@ impl ShellApp {
             }
             Action::WindowMenu(ws) => {
                 log::info!("window menu for workspace {ws}: not implemented yet (M2)");
+                Ok(())
+            }
+            Action::ToggleMute(target) => {
+                if let (Some(s), Some(n)) = (&self._services, self.audio_node(*target)) {
+                    s.audio(AudioCmd::ToggleMute { id: n.id });
+                }
                 Ok(())
             }
             Action::Tray { address, click } => {
@@ -380,6 +397,7 @@ impl App for ShellApp {
                 net: &self.net,
                 claude: &self.claude,
                 smetrics: &self.smetrics,
+                audio: &self.audio,
                 tray: &self.tray,
                 icons: &self.icons,
                 icon_theme: Some(self.cfg.general.icon_theme.as_str()).filter(|t| *t != "auto"),
@@ -424,6 +442,13 @@ impl App for ShellApp {
                 if let Err(e) = self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = \"{dir}\" }})")) {
                     log::warn!("scroll: {e}");
                 }
+            }
+            PointerKind::Scroll { dy, .. } if dy.abs() >= 0.5 => {
+                let Some(target) = hovered.and_then(|i| b.hits[i].audio) else { return };
+                let (Some(s), Some(n)) = (&self._services, self.audio_node(target)) else { return };
+                let step = self.cfg.volume.scroll_step.max(1) as i32;
+                let percent = if dy > 0.0 { -step } else { step };
+                s.audio(AudioCmd::Step { id: n.id, percent, limit: self.cfg.volume.max as f32 / 100.0 });
             }
             _ => {}
         }

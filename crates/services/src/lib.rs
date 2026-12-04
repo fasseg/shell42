@@ -1,5 +1,6 @@
 //! Machine-global services. Each module owns one source of state.
 
+pub mod audio;
 pub mod claude;
 pub mod labels;
 pub mod network;

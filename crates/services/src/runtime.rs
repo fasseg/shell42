@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{claude, network, power, smetrics, tray};
+use crate::{audio, claude, network, power, smetrics, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +15,7 @@ pub enum Update {
     Claude(claude::Usage),
     Smetrics(smetrics::Smetrics),
     Tray(Vec<tray::Item>),
+    Audio(audio::AudioState),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -37,6 +38,7 @@ impl Services {
         let tray_on = cfg.bar.items.iter().any(|i| i == "tray");
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
         let sink: Sink = Arc::new(sink);
+        audio::spawn(sink.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("services")
@@ -60,6 +62,17 @@ impl Services {
             });
         })?;
         Ok(Self { rt: handle, tray: tray_tx })
+    }
+
+    /// Applies an audio change via `wpctl` (fire and forget).
+    pub fn audio(&self, cmd: audio::AudioCmd) {
+        self.rt.spawn(async move {
+            match tokio::process::Command::new("wpctl").args(cmd.args()).kill_on_drop(true).status().await {
+                Ok(s) if s.success() => {}
+                Ok(s) => log::warn!("wpctl {:?}: {s}", cmd.args()),
+                Err(e) => log::warn!("wpctl: {e}"),
+            }
+        });
     }
 
     pub fn tray(&self, cmd: tray::TrayCmd) {
