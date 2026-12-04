@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{audio, claude, network, power, smetrics, tray};
+use crate::{audio, claude, logi, network, power, smetrics, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +16,7 @@ pub enum Update {
     Smetrics(smetrics::Smetrics),
     Tray(Vec<tray::Item>),
     Audio(audio::AudioState),
+    Logi(logi::LogiState),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -27,6 +28,7 @@ pub struct Services {
     tray: tokio::sync::mpsc::UnboundedSender<tray::TrayCmd>,
     smetrics: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     claude: Arc<claude::Trigger>,
+    logi: Arc<tokio::sync::Notify>,
 }
 
 impl Services {
@@ -42,6 +44,8 @@ impl Services {
         let (sm_tx, sm_rx) = tokio::sync::mpsc::unbounded_channel();
         let claude_trigger = Arc::new(claude::Trigger::default());
         let ct = claude_trigger.clone();
+        let logi_trigger = Arc::new(tokio::sync::Notify::new());
+        let lt = logi_trigger.clone();
         let sink: Sink = Arc::new(sink);
         audio::spawn(sink.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -54,6 +58,7 @@ impl Services {
             rt.block_on(async move {
                 tokio::spawn(supervise("upower", sink.clone(), power::run));
                 tokio::spawn(supervise("networkmanager", sink.clone(), network::run));
+                tokio::spawn(logi::run(sink.clone(), lt, Duration::from_secs(300)));
                 if tray_on {
                     tokio::spawn(tray::run(sink.clone(), tray_rx));
                 }
@@ -66,7 +71,7 @@ impl Services {
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger })
+        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger })
     }
 
     /// Brings a connection up/down via `nmcli` (fire and forget).
@@ -112,6 +117,11 @@ impl Services {
                 Err(e) => log::warn!("{prog}: {e}"),
             }
         });
+    }
+
+    /// Re-reads Logi Bolt batteries now.
+    pub fn logi_refresh(&self) {
+        self.logi.notify_one();
     }
 
     pub fn tray(&self, cmd: tray::TrayCmd) {

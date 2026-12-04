@@ -90,6 +90,7 @@ pub struct Model<'a> {
     pub claude: &'a services::claude::Usage,
     pub smetrics: &'a services::smetrics::Smetrics,
     pub audio: &'a services::audio::AudioState,
+    pub logi: &'a services::logi::LogiState,
     pub tray: &'a [services::tray::Item],
     pub apps: &'a [services::apps::App],
     pub icons: &'a IconCache,

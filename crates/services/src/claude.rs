@@ -93,6 +93,10 @@ pub struct Options {
     pub auto_refresh_token: bool,
 }
 
+pub(crate) fn now_unix() -> i64 {
+    now()
+}
+
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }

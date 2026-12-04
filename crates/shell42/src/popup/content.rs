@@ -669,8 +669,28 @@ fn battery(m: &Model, u: &mut Ui) {
         u.sep();
     }
     header(u, "Devices");
-    if p.peripherals.is_empty() {
+    // Bolt devices: an offline one is dropped when UPower reports the same model.
+    let bolt: Vec<_> = m
+        .logi
+        .devices
+        .iter()
+        .filter(|d| d.online || !p.peripherals.iter().any(|x| x.model == d.name))
+        .collect();
+    if p.peripherals.is_empty() && bolt.is_empty() {
         u.small("No device reports a battery", t.fg_muted);
+    }
+    if m.logi.no_access {
+        u.small("Logi Bolt receiver found, but its batteries are unreadable without dist/udev/70-shell42-logitech.rules installed.", t.fg_muted);
+    }
+    for d in &bolt {
+        let state = if d.online {
+            capitalise(&d.state)
+        } else {
+            let seen = chrono::DateTime::from_timestamp(d.seen, 0).map(|x| x.with_timezone(&Local).format("%H:%M").to_string()).unwrap_or_default();
+            format!("Offline · seen {seen}")
+        };
+        let pct = format!("{}{}%", if d.approx { "~" } else { "" }, d.pct);
+        device_entry(u, d.glyph(), &d.name, &format!("Logi Bolt · {state}"), &pct, d.pct as f64, d.online);
     }
     for d in &p.peripherals {
         let source = if d.native_path.contains("/org/bluez") || d.native_path.starts_with("bluez") {
@@ -682,24 +702,39 @@ fn battery(m: &Model, u: &mut Ui) {
         } else {
             ""
         };
-        let f = u.icon.clone();
-        let gl = u.lay(device_glyph(d.kind), &f);
-        let sf = u.small.clone();
-        let ml = u.lay(if d.model.is_empty() { "Device" } else { &d.model }, &sf);
-        let src = u.lay(source, &sf);
-        let pl = u.lay(&format!("{:.0}%", d.percentage), &sf.clone().bold());
-        let y = u.y;
-        u.text_at(gl.clone(), u.pad, y, t.fg);
-        u.text_at(ml.clone(), u.pad + 28.0, y + 2.0, t.fg);
-        u.text_at(src.clone(), u.pad + 36.0 + ml.width, y + 2.0, t.fg_muted);
-        u.text_at(pl.clone(), u.w - u.pad - pl.width, y + 2.0, level_color(t, d.percentage));
-        u.y += gl.height.max(ml.height) + 4.0;
-        let fill = if d.percentage <= 10.0 { t.red } else if d.percentage <= 20.0 { t.yellow } else { FILL };
-        let r = Rect::new(u.pad + 28.0, u.y, u.inner() - 28.0, 4.0);
-        u.rect(r, Corners::all(2.0), t.muted);
-        u.rect(Rect::new(r.x, r.y, (r.w * (d.percentage / 100.0) as f32).max(4.0), 4.0), Corners::all(2.0), fill);
-        u.y += 10.0;
+        let model = if d.model.is_empty() { "Device" } else { &d.model };
+        device_entry(u, device_glyph(d.kind), model, source, &format!("{:.0}%", d.percentage), d.percentage, true);
     }
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// Glyph · model · source/state · percentage, with a level bar below.
+fn device_entry(u: &mut Ui, glyph: &str, model: &str, source: &str, pct_text: &str, pct: f64, online: bool) {
+    let t = u.t;
+    let dim = |c: Color| if online { c } else { c.with_alpha(0.55 * c.a as f32 / 255.0) };
+    let f = u.icon.clone();
+    let gl = u.lay(glyph, &f);
+    let sf = u.small.clone();
+    let ml = u.lay(model, &sf);
+    let src = u.lay(source, &sf);
+    let pl = u.lay(pct_text, &sf.clone().bold());
+    let y = u.y;
+    u.text_at(gl.clone(), u.pad, y, dim(t.fg));
+    u.text_at(ml.clone(), u.pad + 28.0, y + 2.0, dim(t.fg));
+    let px = u.w - u.pad - pl.width;
+    let sx = u.pad + 36.0 + ml.width;
+    u.ops.push(Op::Text(src.clone(), sx, y + 2.0, dim(t.fg_muted), Rect::new(sx, y, (px - 8.0 - sx).max(0.0), 30.0)));
+    u.text_at(pl.clone(), px, y + 2.0, dim(level_color(t, pct)));
+    u.y += gl.height.max(ml.height) + 4.0;
+    let fill = if pct <= 10.0 { t.red } else if pct <= 20.0 { t.yellow } else { FILL };
+    let r = Rect::new(u.pad + 28.0, u.y, u.inner() - 28.0, 4.0);
+    u.rect(r, Corners::all(2.0), dim(t.muted));
+    u.rect(Rect::new(r.x, r.y, (r.w * (pct / 100.0) as f32).max(4.0), 4.0), Corners::all(2.0), dim(fill));
+    u.y += 10.0;
 }
 
 // ---------------------------------------------------------------- smetrics

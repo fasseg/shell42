@@ -28,6 +28,7 @@ macro_rules! model {
             claude: &$s.claude,
             smetrics: &$s.smetrics,
             audio: &$s.audio,
+            logi: &$s.logi,
             tray: &$s.tray,
             apps: &$s.apps,
             icons: &$s.icons,
@@ -68,6 +69,7 @@ pub struct ShellApp {
     claude: services::claude::Usage,
     smetrics: services::smetrics::Smetrics,
     audio: services::audio::AudioState,
+    logi: services::logi::LogiState,
     tray: Vec<services::tray::Item>,
     apps: Vec<services::apps::App>,
     icons: bar::IconCache,
@@ -98,6 +100,7 @@ impl ShellApp {
             claude: Default::default(),
             smetrics: Default::default(),
             audio: Default::default(),
+            logi: Default::default(),
             tray: Vec::new(),
             apps: Vec::new(),
             icons: Default::default(),
@@ -159,6 +162,7 @@ impl ShellApp {
                     services::Update::Smetrics(s) => self.smetrics = s,
                     services::Update::Tray(t) => self.tray = t,
                     services::Update::Audio(a) => self.audio = a,
+                    services::Update::Logi(l) => self.logi = l,
                 }
                 self.redraw_bars(ctx);
                 self.refresh_popup(ctx);
@@ -421,6 +425,11 @@ impl ShellApp {
             Kind::Claude => {
                 if let Some(s) = &self._services {
                     s.claude_refresh(false);
+                }
+            }
+            Kind::Battery => {
+                if let Some(s) = &self._services {
+                    s.logi_refresh();
                 }
             }
             _ => {}

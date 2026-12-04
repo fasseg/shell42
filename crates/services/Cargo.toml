@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 config = { version = "0.1.0", path = "../config" }
 futures-util = "0.3.34"
+libc = "0.2.191"
 log = "0.4.35"
 pipewire = "0.10.1"
 serde = { version = "1.0.229", features = ["derive"] }

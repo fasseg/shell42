@@ -4,6 +4,7 @@ pub mod audio;
 pub mod apps;
 pub mod claude;
 pub mod labels;
+pub mod logi;
 pub mod network;
 pub mod power;
 pub mod runtime;
