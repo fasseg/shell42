@@ -1,0 +1,251 @@
+//! shell42 configuration: `$XDG_CONFIG_HOME/shell42/config.toml`.
+//!
+//! Every field has a default, so a missing file or section means "as shipped". Unknown keys are
+//! ignored (a newer config must not break an older binary).
+
+mod color;
+mod watch;
+
+pub use color::Color;
+pub use watch::{Watcher, watch};
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+    #[error("{path}: {source}")]
+    Parse { path: PathBuf, source: Box<toml::de::Error> },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub general: General,
+    pub theme: Theme,
+    pub bar: Bar,
+    pub clock: Clock,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    pub font: String,
+    pub icon_font: String,
+    pub font_size: f32,
+    pub terminal: String,
+    pub file_manager: String,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            font: "Inter".into(),
+            icon_font: "Symbols Nerd Font".into(),
+            font_size: 16.0,
+            terminal: "ghostty".into(),
+            file_manager: "thunar".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Theme {
+    pub bg: Color,
+    pub bg_dark: Color,
+    pub bg_highlight: Color,
+    pub fg: Color,
+    pub fg_muted: Color,
+    pub muted: Color,
+    pub cyan: Color,
+    pub blue: Color,
+    pub yellow: Color,
+    pub red: Color,
+    pub green: Color,
+    pub accent: Color,
+    pub radius: f32,
+    pub anim_ms: u32,
+    pub popup_alpha: f32,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        let c = |s: &str| Color::parse(s).expect("valid default color");
+        Self {
+            bg: c("#2C3947"),
+            bg_dark: c("#13141e"),
+            bg_highlight: c("#24283b"),
+            fg: c("#c8cee0"),
+            fg_muted: c("#808080"),
+            muted: c("#444b6a"),
+            cyan: c("#0db9d7"),
+            blue: c("#7aa2f7"),
+            yellow: c("#e0af68"),
+            red: c("#f7768e"),
+            green: c("#9ece6a"),
+            accent: c("#547A95"),
+            radius: 10.0,
+            anim_ms: 250,
+            popup_alpha: 0.95,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Position {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    pub position: Position,
+    pub height: u32,
+    pub item_height: u32,
+    pub spacing: u32,
+    /// Output names to show a bar on; `"*"` = all.
+    pub outputs: Vec<String>,
+    /// Bar items in order; omitted items are hidden. The settings cog is always appended.
+    pub items: Vec<String>,
+    pub window_button: WindowButton,
+}
+
+impl Bar {
+    pub fn on_output(&self, name: &str) -> bool {
+        self.outputs.iter().any(|o| o == "*" || o == name)
+    }
+}
+
+pub const DEFAULT_ITEMS: &[&str] = &[
+    "app_menu", "workspace", "windows", "tray", "cpu", "temperature", "claude", "volume",
+    "network", "bluetooth", "battery", "smetrics", "notifications", "idle", "clock",
+    "workspace_menu", "displays", "power",
+];
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            position: Position::Bottom,
+            height: 52,
+            item_height: 36,
+            spacing: 10,
+            outputs: vec!["*".into()],
+            items: DEFAULT_ITEMS.iter().map(|s| (*s).into()).collect(),
+            window_button: WindowButton::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowButton {
+    pub max_width: u32,
+    pub min_width: u32,
+}
+
+impl Default for WindowButton {
+    fn default() -> Self {
+        Self { max_width: 204, min_width: 48 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clock {
+    /// strftime-style format.
+    pub format: String,
+    pub tooltip_format: String,
+    pub week_start: Weekday,
+    pub week_numbers: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Monday,
+    Sunday,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            format: "%H:%M".into(),
+            tooltip_format: "%A, %-d %B %Y  %H:%M:%S".into(),
+            week_start: Weekday::Monday,
+            week_numbers: true,
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/shell42` (falls back to `~/.config/shell42`).
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("shell42")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+impl Config {
+    pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
+        toml::from_str(text).map_err(|e| Error::Parse { path: path.into(), source: Box::new(e) })
+    }
+
+    /// Loads `path`; a missing file yields the defaults.
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text, path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(Error::Io { path: path.into(), source }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_is_default() {
+        assert_eq!(Config::parse("", Path::new("x")).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn partial_and_unknown_keys() {
+        let c = Config::parse(
+            "[bar]\nheight = 40\nitems = [\"clock\"]\n[theme]\nbg = \"#000000\"\n[future]\nx = 1\n",
+            Path::new("x"),
+        )
+        .unwrap();
+        assert_eq!(c.bar.height, 40);
+        assert_eq!(c.bar.item_height, 36);
+        assert_eq!(c.bar.items, vec!["clock"]);
+        assert_eq!(c.theme.bg, Color::parse("#000").unwrap());
+        assert_eq!(c.theme.fg, Theme::default().fg);
+    }
+
+    #[test]
+    fn bad_value_is_error() {
+        assert!(Config::parse("[bar]\nheight = \"tall\"", Path::new("x")).is_err());
+        assert!(Config::parse("[theme]\nbg = \"#zzz\"", Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn outputs_filter() {
+        let mut b = Bar::default();
+        assert!(b.on_output("DP-1"));
+        b.outputs = vec!["eDP-1".into()];
+        assert!(b.on_output("eDP-1"));
+        assert!(!b.on_output("DP-1"));
+    }
+}
