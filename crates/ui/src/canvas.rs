@@ -17,6 +17,8 @@ impl Corners {
 pub struct Canvas<'a> {
     pm: PixmapMut<'a>,
     scale: f32,
+    /// Logical translation applied to everything drawn.
+    off: (f32, f32),
 }
 
 fn paint(c: Color) -> Paint<'static> {
@@ -28,11 +30,55 @@ fn paint(c: Color) -> Paint<'static> {
 
 impl<'a> Canvas<'a> {
     pub fn new(pm: PixmapMut<'a>, scale: f32) -> Self {
-        Self { pm, scale }
+        Self { pm, scale, off: (0.0, 0.0) }
     }
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// Translates subsequent drawing by (dx, dy) logical pixels (absolute, not cumulative).
+    pub fn set_offset(&mut self, dx: f32, dy: f32) {
+        self.off = (dx, dy);
+    }
+
+    fn t(&self) -> Transform {
+        let s = self.scale;
+        Transform::from_row(s, 0.0, 0.0, s, self.off.0 * s, self.off.1 * s)
+    }
+
+    /// Concave fillet: the `r`×`r` square at `(x, y)` minus the quarter disc centred on its
+    /// `corner` (0 = top-left, 1 = top-right, 2 = bottom-right, 3 = bottom-left).
+    pub fn fill_fillet(&mut self, x: f32, y: f32, r: f32, corner: u8, c: Color) {
+        if r <= 0.0 {
+            return;
+        }
+        const K: f32 = 0.552_284_8;
+        // Unit shape with the centre at bottom-left (0, 1), then mirrored into place.
+        let (fx, fy) = match corner {
+            0 => (false, true),
+            1 => (true, true),
+            2 => (true, false),
+            _ => (false, false),
+        };
+        let m = |ux: f32, uy: f32| {
+            let ux = if fx { 1.0 - ux } else { ux };
+            let uy = if fy { 1.0 - uy } else { uy };
+            (x + ux * r, y + uy * r)
+        };
+        let mut pb = PathBuilder::new();
+        let (a, b) = m(0.0, 0.0);
+        pb.move_to(a, b);
+        let (a, b) = m(1.0, 0.0);
+        pb.line_to(a, b);
+        let (a, b) = m(1.0, 1.0);
+        pb.line_to(a, b);
+        let (p1, p2, p3) = (m(1.0, 1.0 - K), m(K, 0.0), m(0.0, 0.0));
+        pb.cubic_to(p1.0, p1.1, p2.0, p2.1, p3.0, p3.1);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), None);
+        }
     }
 
     /// Logical size.
@@ -52,14 +98,14 @@ impl<'a> Canvas<'a> {
 
     pub fn fill_rrect(&mut self, r: Rect, k: Corners, c: Color) {
         if let Some(path) = rrect_path(r, k) {
-            self.pm.fill_path(&path, &paint(c), FillRule::Winding, Transform::from_scale(self.scale, self.scale), None);
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), None);
         }
     }
 
     pub fn stroke_rrect(&mut self, r: Rect, k: Corners, width: f32, c: Color) {
         if let Some(path) = rrect_path(r.inset(width / 2.0, width / 2.0), k) {
             let stroke = tiny_skia::Stroke { width, ..Default::default() };
-            self.pm.stroke_path(&path, &paint(c), &stroke, Transform::from_scale(self.scale, self.scale), None);
+            self.pm.stroke_path(&path, &paint(c), &stroke, self.t(), None);
         }
     }
 
@@ -77,7 +123,7 @@ impl<'a> Canvas<'a> {
         pb.line_to(r.right(), r.bottom());
         pb.close();
         if let Some(path) = pb.finish() {
-            self.pm.fill_path(&path, &paint(c), FillRule::Winding, Transform::from_scale(self.scale, self.scale), None);
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), None);
         }
     }
 
@@ -85,7 +131,7 @@ impl<'a> Canvas<'a> {
     pub fn pixmap(&mut self, pm: &Pixmap, r: Rect) {
         let (sx, sy) = (r.w * self.scale / pm.width() as f32, r.h * self.scale / pm.height() as f32);
         let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
-        let t = Transform::from_row(sx, 0.0, 0.0, sy, r.x * self.scale, r.y * self.scale);
+        let t = Transform::from_row(sx, 0.0, 0.0, sy, (r.x + self.off.0) * self.scale, (r.y + self.off.1) * self.scale);
         self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, t, None);
     }
 
@@ -97,6 +143,8 @@ impl<'a> Canvas<'a> {
 
     /// Like `text`, but only pixels inside the logical rect `clip` are drawn.
     pub fn text_clipped(&mut self, engine: &mut TextEngine, layout: &TextLayout, x: f32, y: f32, c: Color, clip: Rect) {
+        let (x, y) = (x + self.off.0, y + self.off.1);
+        let clip = Rect::new(clip.x + self.off.0, clip.y + self.off.1, clip.w, clip.h);
         let (w, h) = (self.pm.width() as i32, self.pm.height() as i32);
         let s = self.scale;
         let (cx0, cy0) = ((clip.x * s).floor() as i32, (clip.y * s).floor() as i32);

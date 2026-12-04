@@ -361,8 +361,10 @@ version = "0.1.0"
 dependencies = [
  "notify",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1724,6 +1726,7 @@ dependencies = [
  "env_logger",
  "hypr",
  "log",
+ "serde_json",
  "services",
  "ui",
 ]
@@ -2139,6 +2142,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

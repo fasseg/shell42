@@ -1,5 +1,7 @@
 mod app;
 mod bar;
+mod popup;
+mod rearrange;
 mod control;
 
 use clap::{Parser, Subcommand};

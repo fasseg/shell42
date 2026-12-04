@@ -179,7 +179,7 @@ pub fn socket_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join("smetrics.sock")
 }
 
-async fn session(sink: &Sink, state: &mut Smetrics) -> std::io::Result<()> {
+async fn session(sink: &Sink, state: &mut Smetrics, cmds: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> std::io::Result<()> {
     let stream = UnixStream::connect(socket_path()).await?;
     let (rd, mut wr) = stream.into_split();
     for cmd in [
@@ -194,17 +194,22 @@ async fn session(sink: &Sink, state: &mut Smetrics) -> std::io::Result<()> {
     // Updates arrive in bursts (one per topic); coalesce them so the bar repaints once.
     let mut dirty = false;
     loop {
-        let next = if dirty {
-            match tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await {
+        let quiet = if dirty { Duration::from_millis(100) } else { Duration::from_secs(3600) };
+        let next = tokio::select! {
+            r = tokio::time::timeout(quiet, lines.next_line()) => match r {
                 Ok(r) => r?,
                 Err(_) => {
-                    sink(Update::Smetrics(state.clone()));
-                    dirty = false;
+                    if dirty {
+                        sink(Update::Smetrics(state.clone()));
+                        dirty = false;
+                    }
                     continue;
                 }
+            },
+            Some(cmd) = cmds.recv() => {
+                wr.write_all(format!("{cmd}\n").as_bytes()).await?;
+                continue;
             }
-        } else {
-            lines.next_line().await?
         };
         let Some(line) = next else { return Ok(()) };
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -213,11 +218,11 @@ async fn session(sink: &Sink, state: &mut Smetrics) -> std::io::Result<()> {
     }
 }
 
-pub(crate) async fn run(sink: Sink) {
+pub(crate) async fn run(sink: Sink, mut cmds: tokio::sync::mpsc::UnboundedReceiver<Value>) {
     let mut state = Smetrics::default();
     let mut backoff = Duration::from_secs(2);
     loop {
-        match session(&sink, &mut state).await {
+        match session(&sink, &mut state, &mut cmds).await {
             Ok(()) => backoff = Duration::from_secs(2),
             Err(e) => log::debug!("smetrics: {e}"),
         }

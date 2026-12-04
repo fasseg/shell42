@@ -1,6 +1,7 @@
 //! The per-output bar: items laid out left/right of the window-button area, each a "pill".
 
 use crate::app::HyprView;
+use crate::popup::{Join, Kind};
 use config::{Color, Config, Position};
 use services::labels::Labels;
 use services::network::NetState;
@@ -18,10 +19,7 @@ static LOGO_SVG: &[u8] = include_bytes!("../../../assets/shell42.svg");
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     FocusWorkspace(i64),
-    /// Opens the named popup (popups land in M2).
-    Popup(&'static str),
-    /// Context menu for a workspace's first window (M2).
-    WindowMenu(i64),
+    Popup(Kind),
     Tray { address: String, click: TrayClick },
     ToggleMute(AudioTarget),
 }
@@ -53,6 +51,8 @@ pub struct BarState {
 
 pub struct Hit {
     pub rect: Rect,
+    /// Whole pill (popup anchor).
+    pub pill: Rect,
     pub action: Action,
     pub right: Option<Action>,
     pub middle: Option<Action>,
@@ -91,8 +91,11 @@ pub struct Model<'a> {
     pub smetrics: &'a services::smetrics::Smetrics,
     pub audio: &'a services::audio::AudioState,
     pub tray: &'a [services::tray::Item],
+    pub apps: &'a [services::apps::App],
     pub icons: &'a IconCache,
     pub icon_theme: Option<&'a str>,
+    /// Open popup's anchor blend, for the bar on `.0`.
+    pub join: Option<(SurfaceId, Join)>,
 }
 
 pub fn layer_spec(cfg: &Config) -> LayerSpec {
@@ -191,11 +194,11 @@ impl Painter<'_, '_> {
     }
 
     /// Paints `p` at `x`; returns its rect and each segment's rect.
-    fn pill(&mut self, p: &Pill, x: f32, bg: Color, radius: f32, hovered: bool) -> (Rect, Vec<Rect>) {
+    fn pill(&mut self, p: &Pill, x: f32, bg: Color, corners: Corners, hovered: bool) -> (Rect, Vec<Rect>) {
         let r = Rect::new(x, self.y, p.width(self.ih), self.ih);
-        self.c.fill_rrect(r, Corners::all(radius), bg);
+        self.c.fill_rrect(r, corners, bg);
         if hovered {
-            self.c.fill_rrect(r, Corners::all(radius), HOVER);
+            self.c.fill_rrect(r, corners, HOVER);
         }
         let mut cx = r.x + (r.w - p.content()) / 2.0;
         let mut seg_rects = Vec::with_capacity(p.segs.len());
@@ -263,6 +266,8 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
         ih,
         y,
     };
+    let join = m.join.filter(|(s, _)| *s == bar.surface).map(|(_, j)| j);
+    let top = cfg.bar.position == Position::Top;
     let monitor = m.view.monitors.iter().find(|mo| mo.name == bar.output.name);
     let active_ws = monitor.map(|mo| mo.active_workspace.id);
 
@@ -275,7 +280,7 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
 
     let mut x = EDGE;
     for pill in &left_pills {
-        let r = place(bar, &mut p, pill, x, t);
+        let r = place(bar, &mut p, pill, x, t, join.as_ref(), top);
         x = r.right() + spacing;
     }
     let area_start = x;
@@ -284,7 +289,7 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
     let mut rx = w - EDGE - right_w;
     let area_end = rx - spacing;
     for pill in &right_pills {
-        let r = place(bar, &mut p, pill, rx, t);
+        let r = place(bar, &mut p, pill, rx, t, join.as_ref(), top);
         rx = r.right() + spacing;
     }
 
@@ -293,17 +298,50 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
     }
 }
 
+/// Bridge between the anchor pill and the popup, plus concave fillets where it meets the
+/// popup edge; fades in with the slide.
+fn blend_anchor(c: &mut Canvas, j: &Join, t: &config::Theme, top: bool) {
+    if j.t <= 0.0 {
+        return;
+    }
+    let a = j.anchor;
+    let (_, h) = c.size();
+    let col = t.bg.with_alpha(t.popup_alpha * j.t);
+    if top {
+        let gap = h - a.bottom();
+        let r = t.radius.min(gap);
+        c.fill_rect(Rect::new(a.x, a.bottom() - 1.0, a.w, gap + 1.0), col);
+        c.fill_fillet(a.x - r, h - r, r, 0, col);
+        c.fill_fillet(a.right(), h - r, r, 1, col);
+    } else {
+        let gap = a.y;
+        let r = t.radius.min(gap);
+        c.fill_rect(Rect::new(a.x, 0.0, a.w, gap + 1.0), col);
+        c.fill_fillet(a.x - r, 0.0, r, 3, col);
+        c.fill_fillet(a.right(), 0.0, r, 2, col);
+    }
+}
+
 /// Paints a pill and records its hit regions. Hover is tracked per hit, so a pill with
 /// per-segment hits only highlights as a whole when it has a single hit.
-fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::Theme) -> Rect {
+fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::Theme, join: Option<&Join>, top: bool) -> Rect {
     let first = bar.hits.len();
     let hovered = match pill.seg_actions.is_empty() {
         true => bar.hovered == Some(first),
         false => bar.hovered.is_some_and(|h| h >= first && h < first + pill.seg_actions.len()),
     };
-    let (r, mut segs) = p.pill(pill, x, t.bg, t.radius, hovered);
+    let joined = join.filter(|j| (j.anchor.x - x).abs() < 0.5 && (j.anchor.y - p.y).abs() < 0.5);
+    let (bg, corners) = match joined {
+        Some(j) => {
+            let (r, f) = (t.radius, t.radius * (1.0 - j.t));
+            blend_anchor(p.c, j, t, top);
+            (t.bg_dark, if top { Corners(r, r, f, f) } else { Corners(f, f, r, r) })
+        }
+        None => (t.bg, Corners::all(t.radius)),
+    };
+    let (r, mut segs) = p.pill(pill, x, bg, corners, hovered);
     if pill.seg_actions.is_empty() {
-        bar.hits.push(Hit { rect: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None });
+        bar.hits.push(Hit { rect: r, pill: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None });
     } else {
         // Outer segments own the pill's padding, so the whole pill is clickable.
         if let Some(f) = segs.first_mut() {
@@ -315,13 +353,27 @@ fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::T
         }
         for (i, (sr, (l, rt, mid))) in segs.into_iter().zip(&pill.seg_actions).enumerate() {
             let audio = pill.seg_audio.get(i).copied().flatten();
-            bar.hits.push(Hit { rect: sr, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio });
+            bar.hits.push(Hit { rect: sr, pill: r, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio });
         }
     }
     r
 }
 
 /// Tray icon for `it` at `px` physical pixels, cached across bars and repaints.
+/// Themed icon by name (or absolute path), cached.
+pub fn named_icon(m: &Model, name: &str, px: u32) -> Option<Rc<Pixmap>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("named", name).hash(&mut h);
+    let key = (h.finish(), px);
+    if let Some(v) = m.icons.borrow().get(&key) {
+        return v.clone();
+    }
+    let pm = ui::icon::lookup(name, px as u16, m.icon_theme, None).and_then(|p| ui::icon::load(&p, px)).map(Rc::new);
+    m.icons.borrow_mut().insert(key, pm.clone());
+    pm
+}
+
 fn tray_icon(m: &Model, it: &services::tray::Item, px: u32) -> Option<Rc<Pixmap>> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -348,10 +400,10 @@ fn tray_icon(m: &Model, it: &services::tray::Item, px: u32) -> Option<Rc<Pixmap>
 /// Builds one bar item, or `None` when it has nothing to show.
 fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Option<Rc<Pixmap>>) -> Option<Pill> {
     let t = &m.cfg.theme;
-    let mut pill = Pill::new(Action::Popup("none"));
+    let mut pill = Pill::new(Action::Popup(Kind::Settings));
     match key {
         "app_menu" => {
-            pill.action = Action::Popup("app_menu");
+            pill.action = Action::Popup(Kind::AppMenu);
             pill.pad = 4.0;
             pill.segs.push(Seg::Image(logo?, p.ih - 8.0));
         }
@@ -372,12 +424,12 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             }
         }
         "workspace" => {
-            pill.action = Action::Popup("app_list");
+            pill.action = Action::Popup(Kind::AppList);
             let f = p.font.clone().bold();
             pill.segs.push(Seg::Text(p.text.layout(&active_ws?.to_string(), &f), t.blue));
         }
         "cpu" => {
-            pill.action = Action::Popup("cpu");
+            pill.action = Action::Popup(Kind::Cpu);
             pill.pad = 6.0;
             let pad = |q: &std::collections::VecDeque<f32>| {
                 let n = m.cfg.cpu.history.max(2);
@@ -392,7 +444,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         }
         "temperature" => {
             let c = m.sys.temp?;
-            pill.action = Action::Popup("temperature");
+            pill.action = Action::Popup(Kind::Temperature);
             pill.min_content = p.layout("\u{f050f} 888°C").width;
             let col = if c >= m.cfg.temperature.warn { t.yellow } else { t.fg };
             pill.segs.push(p.text_seg(&format!("\u{f050f} {c:.0}°C"), col));
@@ -401,7 +453,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             if !m.net.available {
                 return None;
             }
-            pill.action = Action::Popup("network");
+            pill.action = Action::Popup(Kind::Network);
             let l = p.icon(m.net.glyph());
             pill.segs.push(Seg::Text(l, t.fg));
             if m.net.vpn_active() {
@@ -422,7 +474,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                     None => (off.to_owned(), t.fg_muted),
                 };
                 pill.segs.push(p.text_seg(&txt, col));
-                pill.seg_actions.push((Action::Popup("volume"), None, Some(Action::ToggleMute(target))));
+                pill.seg_actions.push((Action::Popup(Kind::Volume), None, Some(Action::ToggleMute(target))));
                 pill.seg_audio.push(Some(target));
             };
             seg(&mut pill, a.sink(), "\u{f057e} ", "\u{f075f} ", AudioTarget::Sink);
@@ -431,7 +483,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         }
         "battery" => {
             let b = m.power.laptop.as_ref()?;
-            pill.action = Action::Popup("battery");
+            pill.action = Action::Popup(Kind::Battery);
             pill.min_content = p.layout("\u{f0084} 100%").width;
             let charging = matches!(b.state, ChargeState::Charging | ChargeState::Full | ChargeState::PendingCharge) && !m.power.on_battery;
             let col = if b.percentage <= m.cfg.battery.crit {
@@ -451,7 +503,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             if session.is_none() && !no_token {
                 return None;
             }
-            pill.action = Action::Popup("claude");
+            pill.action = Action::Popup(Kind::Claude);
             pill.min_content = p.layout("\u{f09d1}  888%").width;
             let (txt, col) = match session {
                 _ if no_token => ("n/a".to_owned(), t.fg_muted),
@@ -470,7 +522,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         "smetrics" => {
             use services::smetrics::Health;
             let sm = m.smetrics;
-            pill.action = Action::Popup("smetrics");
+            pill.action = Action::Popup(Kind::Smetrics);
             let sev_col = |s: &str| match s {
                 "critical" => t.red,
                 "warning" => t.yellow,
@@ -495,27 +547,27 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             }
         }
         "clock" => {
-            pill.action = Action::Popup("calendar");
+            pill.action = Action::Popup(Kind::Calendar);
             let now = chrono::Local::now().format(&m.cfg.clock.format).to_string();
             pill.segs.push(p.text_seg(&now, t.fg));
         }
         "workspace_menu" => {
-            pill.action = Action::Popup("workspaces");
+            pill.action = Action::Popup(Kind::Workspaces);
             let n = m.view.workspaces.iter().filter(|w| w.id > 0).count();
             pill.segs.push(p.text_seg(&format!("\u{f10ac}  {n}"), t.fg));
         }
         "displays" => {
-            pill.action = Action::Popup("displays");
+            pill.action = Action::Popup(Kind::Displays);
             let l = p.icon("\u{f0379}");
             pill.segs.push(Seg::Text(l, t.fg));
         }
         "power" => {
-            pill.action = Action::Popup("power");
+            pill.action = Action::Popup(Kind::Power);
             let l = p.icon("\u{23fb}");
             pill.segs.push(Seg::Text(l, t.fg));
         }
         "settings" => {
-            pill.action = Action::Popup("settings");
+            pill.action = Action::Popup(Kind::Settings);
             let l = p.icon("\u{f0493}");
             pill.segs.push(Seg::Text(l, t.fg));
         }
@@ -559,12 +611,22 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
         }
         let vis = Rect::new(r.x, r.y, r.w.min(area.right() - r.x), r.h);
         let i = bar.hits.len();
-        p.c.fill_rrect(vis, Corners::all(t.radius), t.bg);
+        let joined = m.join.filter(|(s, j)| *s == bar.surface && (j.anchor.x - vis.x).abs() < 0.5).map(|(_, j)| j);
+        let corners = match joined {
+            Some(j) => {
+                let top = m.cfg.bar.position == Position::Top;
+                blend_anchor(p.c, &j, t, top);
+                let (r, f) = (t.radius, t.radius * (1.0 - j.t));
+                if top { Corners(r, r, f, f) } else { Corners(f, f, r, r) }
+            }
+            None => Corners::all(t.radius),
+        };
+        p.c.fill_rrect(vis, corners, if joined.is_some() { t.bg_dark } else { t.bg });
         if active {
-            p.c.stroke_rrect(vis, Corners::all(t.radius), 2.0, t.accent);
+            p.c.stroke_rrect(vis, corners, 2.0, t.accent);
         }
         if bar.hovered == Some(i) {
-            p.c.fill_rrect(vis, Corners::all(t.radius), HOVER);
+            p.c.fill_rrect(vis, corners, HOVER);
         }
         let l = p.layout(&label);
         let inner = vis.inset(PAD_X.min(vis.w / 4.0), 0.0);
@@ -573,8 +635,9 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
         p.c.text_clipped(p.text, &l, tx, r.y + (r.h - l.height) / 2.0, col, inner);
         bar.hits.push(Hit {
             rect: vis,
+            pill: vis,
             action: Action::FocusWorkspace(wsp.id),
-            right: first.is_some().then_some(Action::WindowMenu(wsp.id)),
+            right: first.is_some().then_some(Action::Popup(Kind::WindowMenu(wsp.id))),
             middle: None,
             workspace: Some(wsp.id),
             audio: None,

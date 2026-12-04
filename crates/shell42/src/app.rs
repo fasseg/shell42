@@ -1,17 +1,41 @@
 use crate::bar::{self, Action, AudioTarget, BarState, TrayClick};
-use services::audio::AudioCmd;
-use services::tray::TrayCmd;
 use crate::control;
+use crate::popup::{self, Confirm, Kind, PAction};
+use services::audio::AudioCmd;
+use services::network::NetCmd;
+use services::tray::TrayCmd;
 use config::Config;
 use hypr::{Client, Event as HyprEvent, Hypr, Monitor, Workspace};
 use services::labels::Labels;
 use services::sys::{Sampler, SysStats};
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ui::calloop::channel::{self, Sender};
 use ui::calloop::timer::{TimeoutAction, Timer};
-use ui::{App, Ctx, OutputRef, PointerEvent, PointerKind, SurfaceId, TextEngine};
+use ui::{App, Ctx, KeyEvent, Keysym, OutputRef, PointerEvent, PointerKind, Rect, SurfaceId, TextEngine};
+
+/// Read-only model for bar/popup painting, borrowed field by field so `self.popup` stays free.
+macro_rules! model {
+    ($s:ident, $join:expr) => {
+        bar::Model {
+            cfg: &$s.cfg,
+            view: &$s.view,
+            sys: &$s.sys,
+            labels: &$s.labels,
+            power: &$s.power,
+            net: &$s.net,
+            claude: &$s.claude,
+            smetrics: &$s.smetrics,
+            audio: &$s.audio,
+            tray: &$s.tray,
+            apps: &$s.apps,
+            icons: &$s.icons,
+            icon_theme: Some($s.cfg.general.icon_theme.as_str()).filter(|t| *t != "auto"),
+            join: $join,
+        }
+    };
+}
 
 /// Everything that reaches the UI thread from elsewhere.
 pub enum Msg {
@@ -45,11 +69,14 @@ pub struct ShellApp {
     smetrics: services::smetrics::Smetrics,
     audio: services::audio::AudioState,
     tray: Vec<services::tray::Item>,
+    apps: Vec<services::apps::App>,
     icons: bar::IconCache,
     _services: Option<services::Services>,
     /// Capture token -> (destination PNG, control reply).
     captures: Vec<(u64, String, std::sync::mpsc::Sender<String>)>,
     _watcher: Option<config::Watcher>,
+    popup: Option<popup::Open>,
+    popup_gen: u64,
 }
 
 impl ShellApp {
@@ -72,10 +99,13 @@ impl ShellApp {
             smetrics: Default::default(),
             audio: Default::default(),
             tray: Vec::new(),
+            apps: Vec::new(),
             icons: Default::default(),
             _services: None,
             captures: Vec::new(),
             _watcher: None,
+            popup: None,
+            popup_gen: 0,
             cfg,
         }
     }
@@ -88,6 +118,7 @@ impl ShellApp {
                 self.view.workspaces = w;
                 self.view.clients = c;
                 self.redraw_bars(ctx);
+                self.refresh_popup(ctx);
             }
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => log::warn!("hyprland query: {e}"),
         }
@@ -130,6 +161,7 @@ impl ShellApp {
                     services::Update::Audio(a) => self.audio = a,
                 }
                 self.redraw_bars(ctx);
+                self.refresh_popup(ctx);
             }
             Msg::Control(req) => {
                 // `capture` replies asynchronously once the frame arrives.
@@ -159,6 +191,21 @@ impl ShellApp {
             }
             ["quit"] => {
                 ctx.exit();
+                "ok".into()
+            }
+            ["popup", "close"] => {
+                self.close_popup(ctx);
+                "ok".into()
+            }
+            ["popup", name, rest @ ..] => {
+                let Some(kind) = Kind::from_name(name) else { return format!("error: unknown popup {name:?}") };
+                let output = rest.first().map(|s| s.to_string()).or_else(|| self.view.monitors.iter().find(|m| m.focused).map(|m| m.name.clone()));
+                let Some(bi) = self.bars.iter().position(|b| Some(&b.output.name) == output.as_ref()).or(if self.bars.is_empty() { None } else { Some(0) }) else {
+                    return "error: no bar".into();
+                };
+                let anchor = self.bars[bi].hits.iter().find(|h| h.action == Action::Popup(kind.clone())).map(|h| h.pill);
+                let anchor = anchor.unwrap_or_else(|| Rect::new(0.0, 8.0, 36.0, 36.0));
+                self.toggle_popup(ctx, bi, kind, anchor);
                 "ok".into()
             }
             _ => format!("error: unknown command {cmd:?}"),
@@ -247,6 +294,9 @@ impl ShellApp {
             if app.cfg.bar.items.iter().any(|i| i == "cpu") {
                 app.redraw_bars(&mut shell.ctx);
             }
+            if app.popup.as_ref().is_some_and(|o| matches!(o.kind, Kind::Cpu | Kind::Temperature)) {
+                app.refresh_popup(&mut shell.ctx);
+            }
             TimeoutAction::ToDuration(Duration::from_millis(app.cfg.cpu.fast_ms.max(250)))
         });
         let slow = Duration::from_millis(self.cfg.cpu.slow_ms.max(1000));
@@ -268,16 +318,12 @@ impl ShellApp {
         }
     }
 
-    /// `at` = screen coordinates of the click (hint for tray items).
-    fn act(&mut self, action: &Action, at: (i32, i32)) {
+    /// `at` = screen coordinates of the click (hint for tray items); `bar`/`anchor` = origin.
+    fn act(&mut self, ctx: &mut Ctx<Self>, action: &Action, at: (i32, i32), bar: usize, anchor: Rect) {
         let res = match action {
             Action::FocusWorkspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
-            Action::Popup(name) => {
-                log::info!("popup {name}: not implemented yet (M2)");
-                Ok(())
-            }
-            Action::WindowMenu(ws) => {
-                log::info!("window menu for workspace {ws}: not implemented yet (M2)");
+            Action::Popup(kind) => {
+                self.toggle_popup(ctx, bar, kind.clone(), anchor);
                 Ok(())
             }
             Action::ToggleMute(target) => {
@@ -293,8 +339,419 @@ impl ShellApp {
                     match click {
                         TrayClick::Activate => s.tray(TrayCmd::Activate { address, x, y }),
                         TrayClick::Secondary => s.tray(TrayCmd::Secondary { address, x, y }),
-                        TrayClick::Menu => log::info!("tray menu: not implemented yet (M2)"),
+                        TrayClick::Menu => self.toggle_popup(ctx, bar, Kind::Tray(address), anchor),
                     }
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = res {
+            log::warn!("{action:?}: {e}");
+        }
+    }
+}
+
+/// `hl.monitor` merges into the existing rule, so only `disabled` changes.
+fn monitor_lua(name: &str, off: bool) -> String {
+    format!("hl.monitor({{ output = {}, disabled = {off} }})", hypr::lua_str(name))
+}
+
+/// Shows/hides a bar item; a re-shown item goes back to its default position.
+pub fn toggle_item(items: &[String], key: &str) -> Vec<String> {
+    if items.iter().any(|i| i == key) {
+        return items.iter().filter(|i| *i != key).cloned().collect();
+    }
+    let order = config::DEFAULT_ITEMS;
+    let rank = |k: &str| order.iter().position(|d| *d == k).unwrap_or(usize::MAX);
+    let mut out = items.to_vec();
+    let pos = out.iter().position(|i| rank(i) > rank(key)).unwrap_or(out.len());
+    out.insert(pos, key.to_owned());
+    out
+}
+
+impl ShellApp {
+    fn rearrange(&self, output: &str) -> hypr::Result<()> {
+        let rules: serde_json::Value = self.hypr.query("workspacerules")?;
+        let monitors: Vec<hypr::Monitor> = self.hypr.query("monitors")?;
+        let clients: Vec<hypr::Client> = self.hypr.query("clients")?;
+        let Some(mon) = monitors.iter().find(|m| m.name == output) else { return Ok(()) };
+        match crate::rearrange::plan(&rules, mon, &clients) {
+            Some(lua) => self.hypr.eval(&lua),
+            None => Ok(()),
+        }
+    }
+
+    /// Hyprland sends no event for scale/enable changes; re-query shortly after.
+    fn schedule_monitor_refresh(&mut self, ctx: &mut Ctx<Self>) {
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(Duration::from_millis(500)), |_, _, shell| {
+            shell.app.resync(&mut shell.ctx);
+            TimeoutAction::Drop
+        });
+    }
+
+    fn anim(&self) -> Duration {
+        Duration::from_millis(self.cfg.theme.anim_ms as u64)
+    }
+
+    fn toggle_popup(&mut self, ctx: &mut Ctx<Self>, bar: usize, kind: Kind, anchor: Rect) {
+        let same = self.popup.as_ref().is_some_and(|o| o.kind == kind && o.closing.is_none() && Some(o.bar) == self.bars.get(bar).map(|b| b.surface));
+        if same {
+            self.close_popup(ctx);
+        } else {
+            self.open_popup(ctx, bar, kind, anchor);
+        }
+    }
+
+    fn open_popup(&mut self, ctx: &mut Ctx<Self>, bar: usize, kind: Kind, anchor: Rect) {
+        self.destroy_popup(ctx);
+        let Some(b) = self.bars.get(bar) else { return };
+        let (output, surface) = (b.output.clone(), b.surface);
+        let Some(((bw, _), _)) = ctx.geometry(surface) else { return };
+        let out_h = self
+            .view
+            .monitors
+            .iter()
+            .find(|m| m.name == output.name)
+            .map(|m| m.height as f32 / m.scale as f32)
+            .or(output.logical_size.map(|s| s.1 as f32))
+            .unwrap_or(1080.0);
+        self.popup_gen += 1;
+        match kind {
+            Kind::AppMenu => self.apps = services::apps::scan(),
+            Kind::Claude => {
+                if let Some(s) = &self._services {
+                    s.claude_refresh(false);
+                }
+            }
+            _ => {}
+        }
+        let m = model!(self, None);
+        let o = popup::create(ctx, &m, &output, surface, kind, anchor, (bw as f32, out_h), self.popup_gen);
+        let anim = self.anim();
+        ctx.animate(o.surface, anim);
+        ctx.animate(surface, anim);
+        self.popup = Some(o);
+    }
+
+    /// Starts the slide-out; surfaces go once it finishes.
+    fn close_popup(&mut self, ctx: &mut Ctx<Self>) {
+        let anim = self.anim();
+        let Some(o) = self.popup.as_mut() else { return };
+        if o.closing.is_some() {
+            return;
+        }
+        o.closing = Some(o.slide(anim));
+        o.started = Instant::now();
+        ctx.animate(o.surface, anim);
+        ctx.animate(o.bar, anim);
+        ctx.destroy(o.shield);
+        let serial = o.serial;
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(anim), move |_, _, shell| {
+            if shell.app.popup.as_ref().is_some_and(|o| o.serial == serial) {
+                shell.app.destroy_popup(&mut shell.ctx);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    fn destroy_popup(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(o) = self.popup.take() {
+            ctx.destroy(o.surface);
+            ctx.destroy(o.shield);
+            ctx.redraw(o.bar);
+        }
+    }
+
+    /// Rebuilds the open popup's content (state changed) and resizes it if needed.
+    fn refresh_popup(&mut self, ctx: &mut Ctx<Self>) {
+        let m = model!(self, None);
+        let Some(o) = self.popup.as_mut() else { return };
+        let w = popup::width(&o.kind, &o.st);
+        let width_changed = (w - o.w).abs() >= 1.0;
+        o.w = w;
+        let ch = popup::rebuild(o, &m, &mut ctx.text);
+        if o.closing.is_none() {
+            let h = ch.min(o.max_h).round();
+            if width_changed || (h - o.h).abs() >= 1.0 {
+                o.h = h;
+                ctx.set_size(o.surface, o.w.round() as u32, o.h as u32);
+                if width_changed && !popup::is_dialog(&o.kind) {
+                    o.x = popup::place_x(o.anchor, o.w, o.out_w);
+                    ctx.set_margin(o.surface, (0, 0, 0, o.x.round() as i32));
+                }
+            }
+            o.scroll = o.scroll.min(o.max_scroll());
+        }
+        ctx.redraw(o.surface);
+    }
+
+    fn popup_pointer(&mut self, ctx: &mut Ctx<Self>, ev: PointerEvent) {
+        let Some(o) = self.popup.as_mut() else { return };
+        if ev.surface == o.shield {
+            if matches!(ev.kind, PointerKind::Press(_)) {
+                self.close_popup(ctx);
+            }
+            return;
+        }
+        match ev.kind {
+            PointerKind::Enter | PointerKind::Motion => o.pointer = Some(ev.pos),
+            PointerKind::Leave => o.pointer = None,
+            PointerKind::Scroll { dy, .. } => {
+                o.scroll = (o.scroll + dy as f32 * 40.0).clamp(0.0, o.max_scroll());
+            }
+            PointerKind::Press(button) => {
+                let Some(hit) = o.hit_at(ev.pos).cloned() else { return };
+                let frac = hit.slider.then(|| ((ev.pos.x - hit.rect.x) / hit.rect.w).clamp(0.0, 1.0));
+                let action = match button {
+                    ui::button::LEFT => Some(hit.action),
+                    ui::button::RIGHT => hit.right,
+                    _ => None,
+                };
+                if let Some(a) = action {
+                    self.popup_action(ctx, a, frac);
+                }
+                return;
+            }
+            PointerKind::Release(_) => return,
+        }
+        self.refresh_popup(ctx);
+    }
+
+    fn popup_key(&mut self, ctx: &mut Ctx<Self>, ev: KeyEvent) {
+        let Some(o) = self.popup.as_mut() else { return };
+        if !ev.pressed || o.closing.is_some() {
+            return;
+        }
+        let editing = matches!(o.kind, Kind::LabelEdit { .. });
+        let focus = o.focusables();
+        let step = |o: &mut popup::Open, d: i32| {
+            if focus.is_empty() {
+                return;
+            }
+            let n = focus.len() as i32;
+            let cur = o.sel.map_or(if d > 0 { -1 } else { n }, |s| s as i32);
+            let next = (cur + d).rem_euclid(n) as usize;
+            o.sel = Some(next);
+            // Keep the selection visible.
+            let r = o.hits[focus[next]].rect;
+            if r.y < o.scroll {
+                o.scroll = r.y.max(0.0);
+            } else if r.bottom() > o.scroll + o.h {
+                o.scroll = (r.bottom() - o.h + 8.0).min(o.max_scroll());
+            }
+        };
+        match ev.keysym {
+            Keysym::Escape => return self.close_popup(ctx),
+            Keysym::Down => step(o, 1),
+            Keysym::Up => step(o, -1),
+            Keysym::Tab => step(o, if ev.mods.shift { -1 } else { 1 }),
+            Keysym::ISO_Left_Tab => step(o, -1),
+            Keysym::Return | Keysym::KP_Enter => {
+                let action = if editing {
+                    Some(PAction::LabelSave)
+                } else {
+                    o.sel.and_then(|s| focus.get(s)).map(|&i| o.hits[i].action.clone())
+                };
+                if let Some(a) = action {
+                    self.popup_action(ctx, a, None);
+                }
+                return;
+            }
+            Keysym::BackSpace if editing => {
+                o.st.input.pop();
+            }
+            _ if editing => {
+                if let Some(t) = ev.utf8.filter(|t| !t.chars().any(char::is_control)) {
+                    o.st.input.push_str(&t);
+                }
+            }
+            _ => return,
+        }
+        self.refresh_popup(ctx);
+    }
+
+    fn popup_action(&mut self, ctx: &mut Ctx<Self>, action: PAction, frac: Option<f32>) {
+        let svc = self._services.as_ref();
+        let res = match &action {
+            PAction::None => Ok(()),
+            PAction::Close => {
+                self.close_popup(ctx);
+                Ok(())
+            }
+            PAction::Open(kind) => {
+                let Some(o) = &self.popup else { return };
+                let (bar, anchor) = (o.bar, o.anchor);
+                if let Some(i) = self.bars.iter().position(|b| b.surface == bar) {
+                    self.open_popup(ctx, i, kind.clone(), anchor);
+                }
+                Ok(())
+            }
+            PAction::Dispatch(expr) => {
+                self.close_popup(ctx);
+                self.hypr.dispatch(expr)
+            }
+            PAction::Exec(cmd) => {
+                self.close_popup(ctx);
+                self.hypr.exec(cmd)
+            }
+            PAction::Volume { id } => {
+                let max = self.cfg.volume.max.max(100) as f32 / 100.0;
+                if let (Some(s), Some(f)) = (svc, frac) {
+                    s.audio(AudioCmd::SetVolume { id: *id, volume: f * max });
+                }
+                Ok(())
+            }
+            PAction::Mute { id } => {
+                if let Some(s) = svc {
+                    s.audio(AudioCmd::ToggleMute { id: *id });
+                }
+                Ok(())
+            }
+            PAction::DefaultNode { id } => {
+                if let Some(s) = svc {
+                    s.audio(AudioCmd::SetDefault { id: *id });
+                }
+                Ok(())
+            }
+            PAction::TrayItem { address, menu_path, id } => {
+                if let Some(s) = svc {
+                    s.tray(TrayCmd::MenuItem { address: address.clone(), menu_path: menu_path.clone(), id: *id });
+                }
+                self.close_popup(ctx);
+                Ok(())
+            }
+            PAction::Month(d) => {
+                if let Some(o) = self.popup.as_mut() {
+                    o.st.month = if *d == 0 { 0 } else { o.st.month + d };
+                }
+                self.refresh_popup(ctx);
+                Ok(())
+            }
+            PAction::MoveWindow { address, workspace } => {
+                self.close_popup(ctx);
+                self.hypr.dispatch(&format!(
+                    "hl.dsp.window.move({{ workspace = {workspace}, window = {} }})",
+                    hypr::lua_str(&format!("address:{address}"))
+                ))
+            }
+            PAction::CloseWindow(address) => {
+                self.close_popup(ctx);
+                self.hypr.dispatch(&format!("hl.dsp.window.close({{ window = {} }})", hypr::lua_str(&format!("address:{address}"))))
+            }
+            PAction::LabelSave => {
+                if let Some(popup::Open { kind: Kind::LabelEdit { class }, st, .. }) = &self.popup {
+                    self.labels.set(class, st.input.trim());
+                    self.redraw_bars(ctx);
+                }
+                self.close_popup(ctx);
+                Ok(())
+            }
+            PAction::Confirmed(c) => {
+                self.close_popup(ctx);
+                match c {
+                    Confirm::Logout => self.hypr.dispatch("hl.dsp.exit()"),
+                    Confirm::Reboot => self.hypr.exec("systemctl reboot"),
+                    Confirm::Poweroff => self.hypr.exec("systemctl poweroff"),
+                }
+            }
+            PAction::Eval(lua) => {
+                self.close_popup(ctx);
+                self.hypr.eval(lua)
+            }
+            PAction::Category(c) => {
+                if let Some(o) = self.popup.as_mut() {
+                    o.st.category = Some(c.clone());
+                    o.scroll = 0.0;
+                }
+                self.refresh_popup(ctx);
+                Ok(())
+            }
+            PAction::Launch(id) => {
+                self.close_popup(ctx);
+                match self.apps.iter().find(|a| &a.id == id) {
+                    Some(a) if a.terminal => self.hypr.exec(&format!("{} -e {}", self.cfg.general.terminal, a.exec)),
+                    Some(a) => self.hypr.exec(&a.exec),
+                    None => Ok(()),
+                }
+            }
+            PAction::Rearrange(output) => {
+                self.close_popup(ctx);
+                self.rearrange(output)
+            }
+            PAction::Sensor(name) => {
+                self.close_popup(ctx);
+                self.sampler.sensor = Some(name.clone());
+                self.sampler.slow(&mut self.sys);
+                self.redraw_bars(ctx);
+                config::edit::set(&config::config_path(), &["temperature", "sensor"], name.as_str()).map_err(Into::into)
+            }
+            PAction::Expand(key) => {
+                if let Some(o) = self.popup.as_mut()
+                    && !o.st.expanded.remove(key)
+                {
+                    o.st.expanded.insert(key.clone());
+                }
+                self.refresh_popup(ctx);
+                Ok(())
+            }
+            PAction::Reconnect(name) => {
+                if let Some(s) = svc {
+                    s.smetrics(serde_json::json!({"cmd": "reconnect", "servers": [name]}));
+                }
+                Ok(())
+            }
+            PAction::NetToggle { uuid, up } => {
+                if let Some(s) = svc {
+                    let uuid = uuid.clone();
+                    s.network(if *up { NetCmd::Up { uuid } } else { NetCmd::Down { uuid } });
+                }
+                Ok(())
+            }
+            PAction::Governor(g) => {
+                // Only values the kernel offers; passed as argv, never through a shell.
+                if let Some(s) = svc
+                    && self.sys.governors.contains(g)
+                {
+                    s.run("pkexec", vec!["cpupower".into(), "frequency-set".into(), "-g".into(), g.clone()]);
+                }
+                Ok(())
+            }
+            PAction::SetScale { output, scale } => {
+                let lua = format!("hl.monitor({{ output = {}, scale = {scale:.6} }})", hypr::lua_str(output));
+                let r = self.hypr.eval(&lua);
+                self.schedule_monitor_refresh(ctx);
+                r
+            }
+            PAction::ToggleOutput { output, enable } => {
+                let r = self.hypr.eval(&monitor_lua(output, !enable));
+                self.schedule_monitor_refresh(ctx);
+                r
+            }
+            PAction::Solo(output) => {
+                let mut lua = monitor_lua(output, false);
+                for mo in self.view.monitors.iter().filter(|mo| &mo.name != output && !mo.disabled) {
+                    lua += " ";
+                    lua += &monitor_lua(&mo.name, true);
+                }
+                let r = self.hypr.eval(&lua);
+                self.schedule_monitor_refresh(ctx);
+                r
+            }
+            PAction::Lock => {
+                self.close_popup(ctx);
+                self.hypr.exec(&self.cfg.power.lock)
+            }
+            PAction::ReloadConfig => {
+                self.reload(ctx);
+                Ok(())
+            }
+            PAction::ToggleItem(key) => {
+                let items = toggle_item(&self.cfg.bar.items, key);
+                config::edit::set_list(&config::config_path(), &["bar", "items"], &items).map_err(Into::into)
+            }
+            PAction::ClaudeRefresh => {
+                if let Some(s) = svc {
+                    s.claude_refresh(true);
                 }
                 Ok(())
             }
@@ -382,32 +839,44 @@ impl App for ShellApp {
         self.bars.push(BarState::new(surface, output.clone()));
     }
 
-    fn output_removed(&mut self, _ctx: &mut Ctx<Self>, output: &OutputRef) {
+    fn output_removed(&mut self, ctx: &mut Ctx<Self>, output: &OutputRef) {
+        if self.popup.as_ref().is_some_and(|o| o.output == output.name) {
+            self.destroy_popup(ctx);
+        }
         self.bars.retain(|b| b.output.wl != output.wl);
     }
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
+        let anim = self.anim();
+        if let Some(o) = self.popup.as_ref().filter(|o| o.surface == id) {
+            popup::paint(o, &self.cfg, text, canvas);
+            return;
+        }
+        if let Some(o) = self.popup.as_ref().filter(|o| o.shield == id) {
+            if popup::is_dialog(&o.kind) {
+                canvas.clear(ui::Color::rgba(0, 0, 0, 128));
+            }
+            return;
+        }
+        let join = self.popup.as_ref().map(|o| (o.bar, o.join(anim)));
         if let Some(b) = self.bars.iter_mut().find(|b| b.surface == id) {
-            let model = bar::Model {
-                cfg: &self.cfg,
-                view: &self.view,
-                sys: &self.sys,
-                labels: &self.labels,
-                power: &self.power,
-                net: &self.net,
-                claude: &self.claude,
-                smetrics: &self.smetrics,
-                audio: &self.audio,
-                tray: &self.tray,
-                icons: &self.icons,
-                icon_theme: Some(self.cfg.general.icon_theme.as_str()).filter(|t| *t != "auto"),
-            };
+            let model = model!(self, join);
             bar::paint(b, &model, text, canvas);
         }
     }
 
+    fn key(&mut self, ctx: &mut Ctx<Self>, ev: KeyEvent) {
+        if self.popup.as_ref().is_some_and(|o| o.surface == ev.surface) {
+            self.popup_key(ctx, ev);
+        }
+    }
+
     fn pointer(&mut self, ctx: &mut Ctx<Self>, ev: PointerEvent) {
-        let Some(b) = self.bars.iter_mut().find(|b| b.surface == ev.surface) else { return };
+        if self.popup.as_ref().is_some_and(|o| o.surface == ev.surface || o.shield == ev.surface) {
+            return self.popup_pointer(ctx, ev);
+        }
+        let Some(bi) = self.bars.iter().position(|b| b.surface == ev.surface) else { return };
+        let b = &mut self.bars[bi];
         let hovered = match ev.kind {
             PointerKind::Leave => None,
             _ => b.hit(ev.pos),
@@ -419,6 +888,7 @@ impl App for ShellApp {
         match ev.kind {
             PointerKind::Press(button) => {
                 let Some(hit) = hovered.map(|i| &b.hits[i]) else { return };
+                let anchor = hit.pill;
                 let action = match button {
                     ui::button::LEFT => Some(hit.action.clone()),
                     ui::button::RIGHT => hit.right.clone(),
@@ -433,7 +903,7 @@ impl App for ShellApp {
                     .map_or((0, 0), |m| (m.x, m.y));
                 let at = (origin.0 + ev.pos.x as i32, origin.1 + ev.pos.y as i32);
                 if let Some(a) = action {
-                    self.act(&a, at);
+                    self.act(ctx, &a, at, bi, anchor);
                 }
             }
             // Scrolling over the window buttons walks this monitor's workspaces.
@@ -454,7 +924,10 @@ impl App for ShellApp {
         }
     }
 
-    fn surface_closed(&mut self, _ctx: &mut Ctx<Self>, id: SurfaceId) {
+    fn surface_closed(&mut self, ctx: &mut Ctx<Self>, id: SurfaceId) {
+        if self.popup.as_ref().is_some_and(|o| o.surface == id || o.shield == id || o.bar == id) {
+            self.destroy_popup(ctx);
+        }
         self.bars.retain(|b| b.surface != id);
     }
 }

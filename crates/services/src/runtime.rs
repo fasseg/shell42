@@ -25,6 +25,8 @@ pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
 pub struct Services {
     rt: tokio::runtime::Handle,
     tray: tokio::sync::mpsc::UnboundedSender<tray::TrayCmd>,
+    smetrics: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    claude: Arc<claude::Trigger>,
 }
 
 impl Services {
@@ -37,6 +39,9 @@ impl Services {
         let smetrics_on = cfg.bar.items.iter().any(|i| i == "smetrics");
         let tray_on = cfg.bar.items.iter().any(|i| i == "tray");
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sm_tx, sm_rx) = tokio::sync::mpsc::unbounded_channel();
+        let claude_trigger = Arc::new(claude::Trigger::default());
+        let ct = claude_trigger.clone();
         let sink: Sink = Arc::new(sink);
         audio::spawn(sink.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -53,15 +58,26 @@ impl Services {
                     tokio::spawn(tray::run(sink.clone(), tray_rx));
                 }
                 if smetrics_on {
-                    tokio::spawn(smetrics::run(sink.clone()));
+                    tokio::spawn(smetrics::run(sink.clone(), sm_rx));
                 }
                 if claude_on {
-                    tokio::spawn(claude::run(sink.clone(), claude_opts));
+                    tokio::spawn(claude::run(sink.clone(), claude_opts, ct));
                 }
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle, tray: tray_tx })
+        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger })
+    }
+
+    /// Brings a connection up/down via `nmcli` (fire and forget).
+    pub fn network(&self, cmd: crate::network::NetCmd) {
+        self.rt.spawn(async move {
+            match tokio::process::Command::new("nmcli").args(cmd.args()).kill_on_drop(true).output().await {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => log::warn!("nmcli {cmd:?}: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => log::warn!("nmcli: {e}"),
+            }
+        });
     }
 
     /// Applies an audio change via `wpctl` (fire and forget).
@@ -71,6 +87,29 @@ impl Services {
                 Ok(s) if s.success() => {}
                 Ok(s) => log::warn!("wpctl {:?}: {s}", cmd.args()),
                 Err(e) => log::warn!("wpctl: {e}"),
+            }
+        });
+    }
+
+    /// Sends a raw command to the smetrics daemon (e.g. `{"cmd":"reconnect",…}`).
+    pub fn smetrics(&self, cmd: serde_json::Value) {
+        let _ = self.smetrics.send(cmd);
+    }
+
+    /// Fetches Claude usage now (if the last reading is older than a minute); with `token`,
+    /// first lets Claude Code renew an expired token.
+    pub fn claude_refresh(&self, token: bool) {
+        self.claude.fire(token);
+    }
+
+    /// Runs a program with argv (no shell) and logs failures.
+    pub fn run(&self, prog: &str, args: Vec<String>) {
+        let prog = prog.to_owned();
+        self.rt.spawn(async move {
+            match tokio::process::Command::new(&prog).args(&args).kill_on_drop(true).output().await {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => log::warn!("{prog}: {} {}", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => log::warn!("{prog}: {e}"),
             }
         });
     }

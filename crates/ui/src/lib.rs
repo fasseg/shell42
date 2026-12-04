@@ -15,9 +15,10 @@ pub use canvas::{Canvas, Corners};
 pub use config::Color;
 pub use geom::{Point, Rect};
 pub use shell::{
-    App, Ctx, KeyboardMode, LayerSpec, OutputRef, PointerEvent, PointerKind, Shell, SurfaceId, run,
+    App, Ctx, KeyboardMode, LayerSpec, OutputRef, KeyEvent, PointerEvent, PointerKind, Shell, SurfaceId, run,
 };
 pub use smithay_client_toolkit::reexports::calloop;
+pub use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 pub use smithay_client_toolkit::shell::wlr_layer::{Anchor, Layer};
 pub use text::{Font, TextEngine, TextLayout};
 pub use tiny_skia::Pixmap;

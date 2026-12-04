@@ -3,6 +3,7 @@
 use crate::runtime::{Sink, Update};
 use system_tray::client::{ActivateRequest, Client, Event, UpdateEvent};
 use system_tray::item::{IconPixmap, Status, StatusNotifierItem};
+pub use system_tray::menu;
 use system_tray::menu::TrayMenu;
 use tokio::sync::mpsc;
 
@@ -20,6 +21,8 @@ pub struct Item {
     pub passive: bool,
     pub item_is_menu: bool,
     pub menu: Option<TrayMenu>,
+    /// DBusMenu object path.
+    pub menu_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +59,7 @@ fn from_sni(address: &str, s: &StatusNotifierItem) -> Item {
         passive: s.status == Status::Passive,
         item_is_menu: s.item_is_menu,
         menu: None,
+        menu_path: s.menu.clone(),
     }
 }
 

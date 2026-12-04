@@ -71,6 +71,22 @@ pub fn rank(pct: f64, severity: Option<&str>, warn: f64, crit: f64) -> u8 {
     }
 }
 
+/// Wakes the poll loop early.
+#[derive(Debug, Default)]
+pub struct Trigger {
+    notify: tokio::sync::Notify,
+    token: std::sync::atomic::AtomicBool,
+}
+
+impl Trigger {
+    pub fn fire(&self, token: bool) {
+        if token {
+            self.token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.notify.notify_one();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub interval: Duration,
@@ -241,11 +257,32 @@ fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?.to_str()?.split(':').map(|d| PathBuf::from(d).join(name)).find(|p| p.is_file())
 }
 
-pub(crate) async fn run(sink: Sink, opts: Options) {
+pub(crate) async fn run(sink: Sink, opts: Options, trigger: std::sync::Arc<Trigger>) {
     let mut cur = read_cache();
     sink(Update::Claude(cur.clone()));
     let mut last_token_refresh: i64 = 0;
+    let mut first = true;
     loop {
+        if !first {
+            tokio::select! {
+                _ = tokio::time::sleep(opts.interval) => {}
+                _ = trigger.notify.notified() => {
+                    if trigger.token.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        sink(Update::Claude(Usage { error: Some("refreshing token…".into()), ..cur.clone() }));
+                        if let Err(e) = refresh_token().await {
+                            cur.error = Some(e);
+                            sink(Update::Claude(cur.clone()));
+                            continue;
+                        }
+                        last_token_refresh = now();
+                    } else if now() - cur.fetched_at < 60 {
+                        // Opening the popup must not hammer the endpoint.
+                        continue;
+                    }
+                }
+            }
+        }
+        first = false;
         let old = cur.clone();
         cur = tokio::task::spawn_blocking(move || {
             let u = fetch(&old);
@@ -261,11 +298,14 @@ pub(crate) async fn run(sink: Sink, opts: Options) {
         if cur.token == Token::Expired && opts.auto_refresh_token && now() - last_token_refresh >= 900 {
             last_token_refresh = now();
             match refresh_token().await {
-                Ok(()) => continue,
+                Ok(()) => {
+                    // Fetch again right away with the renewed token.
+                    first = true;
+                    continue;
+                }
                 Err(e) => log::warn!("claude: {e}"),
             }
         }
-        tokio::time::sleep(opts.interval).await;
     }
 }
 

@@ -4,6 +4,7 @@
 //! ignored (a newer config must not break an older binary).
 
 mod color;
+pub mod edit;
 mod watch;
 
 pub use color::Color;
@@ -32,6 +33,36 @@ pub struct Config {
     pub battery: BatteryCfg,
     pub claude: Claude,
     pub volume: Volume,
+    pub power: Power,
+    pub commands: Commands,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Power {
+    /// Screen locker command.
+    pub lock: String,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self { lock: "hyprlock".into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Commands {
+    /// Graphical display arrangement tool (shown in the displays popup if installed).
+    pub display_arrange: String,
+    /// Hyprland config editor (shown in the settings popup if installed).
+    pub hypr_config: String,
+}
+
+impl Default for Commands {
+    fn default() -> Self {
+        Self { display_arrange: "nwg-displays".into(), hypr_config: "hyprconf".into() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

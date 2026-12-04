@@ -13,7 +13,7 @@ use smithay_client_toolkit::{
         client::{
             Connection, Proxy, QueueHandle,
             globals::{GlobalList, registry_queue_init},
-            protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
         },
         protocols::wp::{
             fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
@@ -24,6 +24,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent as SctkKeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{PointerEvent as SctkPointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
@@ -35,6 +36,7 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
+use std::time::{Duration, Instant};
 use tiny_skia::PixmapMut;
 
 /// Opaque handle to a surface owned by the shell.
@@ -90,6 +92,17 @@ pub struct PointerEvent {
     pub kind: PointerKind,
 }
 
+#[derive(Debug, Clone)]
+pub struct KeyEvent {
+    /// Surface holding keyboard focus.
+    pub surface: SurfaceId,
+    pub keysym: Keysym,
+    /// Text produced by the key, if any.
+    pub utf8: Option<String>,
+    pub mods: Modifiers,
+    pub pressed: bool,
+}
+
 /// The application driven by the shell.
 pub trait App: Sized + 'static {
     /// Called once the loop is up; register timers/channels on `ctx.loop_handle()`.
@@ -103,6 +116,10 @@ pub trait App: Sized + 'static {
     fn surface_closed(&mut self, _ctx: &mut Ctx<Self>, _id: SurfaceId) {}
     /// A `shell42:<name>` global shortcut was pressed or released.
     fn shortcut(&mut self, _ctx: &mut Ctx<Self>, _name: &str, _pressed: bool) {}
+    /// Key press/repeat (`pressed`) or release on the focused surface.
+    fn key(&mut self, _ctx: &mut Ctx<Self>, _ev: KeyEvent) {}
+    /// Keyboard focus moved to `Some(surface)` or away from all our surfaces.
+    fn keyboard_focus(&mut self, _ctx: &mut Ctx<Self>, _surface: Option<SurfaceId>) {}
     /// Result of `Ctx::capture_window` (`None` = failed).
     fn captured(&mut self, _ctx: &mut Ctx<Self>, _token: u64, _frame: Option<tiny_skia::Pixmap>) {}
 }
@@ -119,6 +136,8 @@ struct Surface {
     configured: bool,
     dirty: bool,
     frame_pending: bool,
+    /// Repaint on every frame until then.
+    animate_until: Option<Instant>,
     pool: Option<SlotPool>,
 }
 
@@ -152,6 +171,16 @@ pub struct Ctx<A: App> {
     pub(crate) captures: Vec<PendingCapture>,
     pub(crate) capture_pool: Option<SlotPool>,
     next_token: u64,
+    kbd_focus: Option<SurfaceId>,
+    mods: Modifiers,
+}
+
+fn keyboard_mode(m: KeyboardMode) -> KeyboardInteractivity {
+    match m {
+        KeyboardMode::None => KeyboardInteractivity::None,
+        KeyboardMode::OnDemand => KeyboardInteractivity::OnDemand,
+        KeyboardMode::Exclusive => KeyboardInteractivity::Exclusive,
+    }
 }
 
 impl<A: App> Ctx<A> {
@@ -181,11 +210,7 @@ impl<A: App> Ctx<A> {
         layer.set_exclusive_zone(spec.exclusive_zone);
         let (t, r, b, l) = spec.margin;
         layer.set_margin(t, r, b, l);
-        layer.set_keyboard_interactivity(match spec.keyboard {
-            KeyboardMode::None => KeyboardInteractivity::None,
-            KeyboardMode::OnDemand => KeyboardInteractivity::OnDemand,
-            KeyboardMode::Exclusive => KeyboardInteractivity::Exclusive,
-        });
+        layer.set_keyboard_interactivity(keyboard_mode(spec.keyboard));
         layer.commit();
         self.surfaces.push(Surface {
             id,
@@ -198,6 +223,7 @@ impl<A: App> Ctx<A> {
             configured: false,
             dirty: true,
             frame_pending: false,
+            animate_until: None,
             pool: None,
         });
         id
@@ -212,6 +238,34 @@ impl<A: App> Ctx<A> {
         if let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) {
             s.dirty = true;
         }
+    }
+
+    /// Repaints `id` every frame for `dur` (plus once more at the end).
+    pub fn animate(&mut self, id: SurfaceId, dur: Duration) {
+        if let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) {
+            let until = Instant::now() + dur;
+            s.animate_until = Some(s.animate_until.map_or(until, |u| u.max(until)));
+            s.dirty = true;
+        }
+    }
+
+    pub fn set_keyboard(&mut self, id: SurfaceId, mode: KeyboardMode) {
+        if let Some(s) = self.surfaces.iter().find(|s| s.id == id) {
+            s.layer.set_keyboard_interactivity(keyboard_mode(mode));
+            s.layer.commit();
+        }
+    }
+
+    pub fn set_margin(&mut self, id: SurfaceId, margin: (i32, i32, i32, i32)) {
+        if let Some(s) = self.surfaces.iter().find(|s| s.id == id) {
+            let (t, r, b, l) = margin;
+            s.layer.set_margin(t, r, b, l);
+            s.layer.commit();
+        }
+    }
+
+    pub fn keyboard_focus(&self) -> Option<SurfaceId> {
+        self.kbd_focus
     }
 
     pub fn redraw_all(&mut self) {
@@ -274,6 +328,7 @@ pub struct Shell<A: App> {
     outputs: OutputState,
     seats: SeatState,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     known_outputs: Vec<OutputRef>,
 }
 
@@ -303,6 +358,8 @@ pub fn run<A: App>(app: A) -> Result<(), Box<dyn std::error::Error>> {
         captures: Vec::new(),
         capture_pool: None,
         next_token: 1,
+        kbd_focus: None,
+        mods: Modifiers::default(),
     };
     if ctx.fractional.is_none() || ctx.viewporter.is_none() {
         log::warn!("no fractional-scale/viewporter; falling back to integer scaling");
@@ -314,6 +371,7 @@ pub fn run<A: App>(app: A) -> Result<(), Box<dyn std::error::Error>> {
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
         pointer: None,
+        keyboard: None,
         known_outputs: Vec::new(),
     };
     shell.app.init(&mut shell.ctx);
@@ -420,7 +478,14 @@ impl<A: App> CompositorHandler for Shell<A> {
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, wl: &wl_surface::WlSurface, _: u32) {
         if let Some(i) = self.ctx.index_of_wl(wl) {
-            self.ctx.surfaces[i].frame_pending = false;
+            let s = &mut self.ctx.surfaces[i];
+            s.frame_pending = false;
+            if let Some(until) = s.animate_until {
+                s.dirty = true;
+                if Instant::now() >= until {
+                    s.animate_until = None;
+                }
+            }
         }
     }
 
@@ -490,6 +555,11 @@ impl<A: App> SeatHandler for Shell<A> {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            let lh = self.ctx.loop_handle.clone();
+            let repeat = Box::new(|shell: &mut Self, _: &wl_keyboard::WlKeyboard, e: SctkKeyEvent| shell.key_event(e, true));
+            self.keyboard = self.seats.get_keyboard_with_repeat(qh, &seat, None, lh, repeat).ok();
+        }
     }
 
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
@@ -497,6 +567,11 @@ impl<A: App> SeatHandler for Shell<A> {
             && let Some(p) = self.pointer.take()
         {
             p.release();
+        }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
         }
     }
 
@@ -533,6 +608,43 @@ impl<A: App> PointerHandler for Shell<A> {
             };
             self.app.pointer(&mut self.ctx, ev);
         }
+    }
+}
+
+impl<A: App> Shell<A> {
+    fn key_event(&mut self, e: SctkKeyEvent, pressed: bool) {
+        let Some(surface) = self.ctx.kbd_focus else { return };
+        let ev = KeyEvent { surface, keysym: e.keysym, utf8: e.utf8, mods: self.ctx.mods, pressed };
+        self.app.key(&mut self.ctx, ev);
+    }
+}
+
+impl<A: App> KeyboardHandler for Shell<A> {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, wl: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        let id = self.ctx.index_of_wl(wl).map(|i| self.ctx.surfaces[i].id);
+        self.ctx.kbd_focus = id;
+        self.app.keyboard_focus(&mut self.ctx, id);
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.ctx.kbd_focus = None;
+        self.app.keyboard_focus(&mut self.ctx, None);
+    }
+
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: SctkKeyEvent) {
+        self.key_event(e, true);
+    }
+
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: SctkKeyEvent) {
+        self.key_event(e, true);
+    }
+
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: SctkKeyEvent) {
+        self.key_event(e, false);
+    }
+
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.ctx.mods = m;
     }
 }
 
