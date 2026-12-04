@@ -3,6 +3,7 @@
 //! painted by the bar). A transparent shield on the Top layer closes it on outside clicks.
 
 pub mod content;
+pub mod picker;
 pub mod ui;
 
 use crate::bar::Model;
@@ -37,6 +38,9 @@ pub enum Kind {
     Idle,
     /// NetworkManager password prompt.
     Secret(services::nm_agent::SecretRequest),
+    Launcher,
+    Clipboard,
+    Pass,
 }
 
 impl Kind {
@@ -59,6 +63,9 @@ impl Kind {
             "settings" => Self::Settings,
             "bluetooth" => Self::Bluetooth,
             "idle" => Self::Idle,
+            "launcher" => Self::Launcher,
+            "clipboard" => Self::Clipboard,
+            "passmenu" => Self::Pass,
             "logout" => Self::Confirm(Confirm::Logout),
             "reboot" => Self::Confirm(Confirm::Reboot),
             "poweroff" => Self::Confirm(Confirm::Poweroff),
@@ -133,6 +140,13 @@ pub enum PAction {
     SecretSubmit,
     /// Show/hide the typed secret.
     Reveal,
+    LaunchAction { id: String, idx: usize },
+    /// Type the entry's first line into the focused window.
+    PassType(String),
+    PassCopy(String),
+    /// Raw cliphist line.
+    ClipCopy(String),
+    ClipDelete(String),
 }
 
 /// Per-popup mutable state that survives rebuilds.
@@ -151,7 +165,12 @@ pub struct State {
 
 /// Dialogs are centred cards over a dimmed output instead of sliding out of the bar.
 pub fn is_dialog(kind: &Kind) -> bool {
-    matches!(kind, Kind::LabelEdit { .. } | Kind::Confirm(_) | Kind::Secret(_))
+    matches!(kind, Kind::LabelEdit { .. } | Kind::Confirm(_) | Kind::Secret(_)) || is_picker(kind)
+}
+
+/// Search dialogs: typing filters, Enter picks the selection (or the first result).
+pub fn is_picker(kind: &Kind) -> bool {
+    matches!(kind, Kind::Launcher | Kind::Clipboard | Kind::Pass)
 }
 
 pub fn on_path(cmd: &str) -> bool {
@@ -249,8 +268,10 @@ impl Open {
 
 pub const WIDTH_DEFAULT: f32 = 300.0;
 
-pub fn width(kind: &Kind, st: &State) -> f32 {
+pub fn width(kind: &Kind, st: &State, cfg: &config::Config) -> f32 {
     match kind {
+        Kind::Launcher => cfg.launcher.width.clamp(300, 2000) as f32,
+        Kind::Clipboard | Kind::Pass => 600.0,
         Kind::AppMenu if st.category.is_some() => 540.0,
         Kind::AppMenu => 220.0,
         Kind::Confirm(_) => 300.0,
@@ -342,7 +363,7 @@ pub fn create<A: ::ui::App>(
     out_size: (f32, f32),
     serial: u64,
 ) -> Open {
-    let w = width(&kind, &State::default());
+    let w = width(&kind, &State::default(), m.cfg);
     let x = place_x(anchor, w, out_size.0);
     let mut o = Open {
         kind,

@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{audio, bluetooth, claude, logi, network, nm_agent, power, profiles, smetrics, tray};
+use crate::{audio, bluetooth, clipboard, claude, logi, network, nm_agent, power, profiles, smetrics, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ pub enum Update {
     /// NetworkManager withdrew a request (close its dialog).
     SecretDone(u64),
     Profiles(profiles::Profiles),
+    Clipboard(Vec<clipboard::Entry>),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -39,6 +40,7 @@ pub struct Services {
     net_watch: Arc<network::Watch>,
     secrets: Arc<nm_agent::Pending>,
     nm_conn: Arc<tokio::sync::OnceCell<zbus::Connection>>,
+    sink: Sink,
 }
 
 impl Services {
@@ -71,6 +73,7 @@ impl Services {
             .enable_all()
             .build()?;
         let handle = rt.handle().clone();
+        let own_sink = sink.clone();
         std::thread::Builder::new().name("services-rt".into()).spawn(move || {
             rt.block_on(async move {
                 tokio::spawn(supervise("upower", sink.clone(), power::run));
@@ -93,7 +96,7 @@ impl Services {
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, net_watch, secrets, nm_conn: Default::default(), bt: bt_tx })
+        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, net_watch, secrets, nm_conn: Default::default(), sink: own_sink, bt: bt_tx })
     }
 
     /// Applies a NetworkManager change over D-Bus (fire and forget).
@@ -106,6 +109,17 @@ impl Services {
             };
             if let Err(e) = network::exec(conn, cmd.clone()).await {
                 log::warn!("network {cmd:?}: {e}");
+            }
+        });
+    }
+
+    /// Reads clipboard history; arrives as `Update::Clipboard`.
+    pub fn clipboard_list(&self, max: usize) {
+        let sink = self.sink.clone();
+        self.rt.spawn(async move {
+            match clipboard::list(max).await {
+                Ok(v) => sink(Update::Clipboard(v)),
+                Err(e) => log::warn!("cliphist: {e}"),
             }
         });
     }

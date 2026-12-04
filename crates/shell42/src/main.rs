@@ -1,5 +1,6 @@
 mod app;
 mod bar;
+mod osd;
 mod popup;
 mod rearrange;
 mod tooltip;

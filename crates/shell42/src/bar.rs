@@ -104,6 +104,10 @@ pub struct Model<'a> {
     pub profiles: &'a services::profiles::Profiles,
     /// Idle inhibitor active.
     pub idle: bool,
+    /// Launcher recents (desktop ids, newest first).
+    pub recent: &'a [String],
+    pub clip: &'a [services::clipboard::Entry],
+    pub pass: &'a [String],
     pub tray: &'a [services::tray::Item],
     pub apps: &'a [services::apps::App],
     pub icons: &'a IconCache,

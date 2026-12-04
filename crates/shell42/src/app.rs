@@ -32,6 +32,9 @@ macro_rules! model {
             bt: &$s.bt,
             profiles: &$s.profiles,
             idle: $s.idle,
+            recent: &$s.recent,
+            clip: &$s.clip,
+            pass: &$s.pass_entries,
             tray: &$s.tray,
             apps: &$s.apps,
             icons: &$s.icons,
@@ -77,6 +80,13 @@ pub struct ShellApp {
     profiles: services::profiles::Profiles,
     /// Idle inhibitor on (held by the first bar's surface).
     idle: bool,
+    osd: Option<crate::osd::Osd>,
+    osd_serial: u64,
+    /// Every output (bars may be disabled on some); OSDs go to the focused one.
+    outputs: Vec<OutputRef>,
+    recent: Vec<String>,
+    clip: Vec<services::clipboard::Entry>,
+    pass_entries: Vec<String>,
     /// Secret prompts waiting behind the open one.
     secrets: std::collections::VecDeque<services::nm_agent::SecretRequest>,
     tray: Vec<services::tray::Item>,
@@ -115,6 +125,12 @@ impl ShellApp {
             profiles: Default::default(),
             idle: cfg.power.idle_inhibit_default,
             secrets: Default::default(),
+            osd: None,
+            osd_serial: 0,
+            outputs: Vec::new(),
+            recent: popup::picker::load_recent(),
+            clip: Vec::new(),
+            pass_entries: Vec::new(),
             tray: Vec::new(),
             apps: Vec::new(),
             icons: Default::default(),
@@ -176,7 +192,14 @@ impl ShellApp {
                     services::Update::Claude(c) => self.claude = c,
                     services::Update::Smetrics(s) => self.smetrics = s,
                     services::Update::Tray(t) => self.tray = t,
-                    services::Update::Audio(a) => self.audio = a,
+                    services::Update::Audio(a) => {
+                        let change = crate::osd::audio_change(&self.audio, &a);
+                        self.audio = a;
+                        if let Some(k) = change {
+                            self.osd_audio(ctx, k);
+                        }
+                    }
+                    services::Update::Clipboard(c) => self.clip = c,
                     services::Update::Logi(l) => self.logi = l,
                     services::Update::Bluetooth(b) => self.bt = b,
                     services::Update::Profiles(p) => self.profiles = p,
@@ -226,6 +249,46 @@ impl ShellApp {
                 ctx.exit();
                 "ok".into()
             }
+            ["launcher"] => self.toggle_picker(ctx, Kind::Launcher),
+            ["passmenu"] => self.toggle_picker(ctx, Kind::Pass),
+            ["clipboard"] => self.toggle_picker(ctx, Kind::Clipboard),
+            ["clipboard", "wipe"] => {
+                if let Some(s) = &self._services {
+                    s.runtime().spawn(async {
+                        if let Err(e) = services::clipboard::wipe().await {
+                            log::warn!("cliphist wipe: {e}");
+                        }
+                    });
+                }
+                "ok".into()
+            }
+            ["osd", "volume"] => {
+                self.osd_audio(ctx, crate::osd::Kind::Volume);
+                "ok".into()
+            }
+            ["osd", "mic"] => {
+                self.osd_audio(ctx, crate::osd::Kind::Mic);
+                "ok".into()
+            }
+            ["osd", "brightness"] => match services::brightness::read() {
+                Some(b) => {
+                    self.show_osd(ctx, crate::osd::Shown { kind: crate::osd::Kind::Brightness, value: b.frac(), muted: false, mic_muted: false });
+                    "ok".into()
+                }
+                None => "error: no backlight".into(),
+            },
+            ["osd", "capslock"] => {
+                // The LED follows the key press shortly; read it after a moment.
+                let _ = ctx.loop_handle().insert_source(Timer::from_duration(Duration::from_millis(60)), |_, _, shell| {
+                    if let Some(on) = crate::osd::capslock() {
+                        let s = crate::osd::Shown { kind: crate::osd::Kind::CapsLock, value: if on { 1.0 } else { 0.0 }, muted: false, mic_muted: false };
+                        shell.app.show_osd(&mut shell.ctx, s);
+                    }
+                    TimeoutAction::Drop
+                });
+                "ok".into()
+            }
+            ["brightness", arg] => self.brightness(ctx, arg),
             ["idle", rest @ ..] => {
                 let on = match rest {
                     ["on"] => true,
@@ -540,6 +603,14 @@ impl ShellApp {
                     s.logi_refresh();
                 }
             }
+            Kind::Launcher => self.apps = services::apps::scan(),
+            Kind::Clipboard => {
+                self.clip.clear();
+                if let Some(s) = &self._services {
+                    s.clipboard_list(self.cfg.clipboard.max_items);
+                }
+            }
+            Kind::Pass => self.pass_entries = services::pass::entries(&services::pass::store_dir(&self.cfg.pass.store)),
             Kind::Network => {
                 if let Some(s) = &self._services {
                     s.network_watch(true);
@@ -582,6 +653,9 @@ impl ShellApp {
             ctx.destroy(o.surface);
             ctx.destroy(o.shield);
             ctx.redraw(o.bar);
+            // History and entry names don't linger in memory.
+            self.clip = Vec::new();
+            self.pass_entries = Vec::new();
             if let Some(s) = &self._services {
                 match &o.kind {
                     Kind::Network => s.network_watch(false),
@@ -598,6 +672,93 @@ impl ShellApp {
                 }
             }
         }
+    }
+
+    fn focused_output(&self) -> Option<&OutputRef> {
+        let name = self.view.monitors.iter().find(|m| m.focused).map(|m| m.name.as_str());
+        self.outputs.iter().find(|o| Some(o.name.as_str()) == name).or(self.outputs.first())
+    }
+
+    fn osd_audio(&mut self, ctx: &mut Ctx<Self>, kind: crate::osd::Kind) {
+        let node = if kind == crate::osd::Kind::Mic { self.audio.source() } else { self.audio.sink() };
+        let Some(n) = node else { return };
+        let mic_muted = self.audio.source().is_none_or(|s| s.mute || s.volume <= 0.0);
+        let shown = crate::osd::Shown { kind, value: n.volume, muted: n.mute, mic_muted: kind == crate::osd::Kind::Volume && mic_muted };
+        self.show_osd(ctx, shown);
+    }
+
+    /// Shows (or updates) the OSD on the focused output and restarts its timeout.
+    fn show_osd(&mut self, ctx: &mut Ctx<Self>, shown: crate::osd::Shown) {
+        if !self.cfg.osd.kinds.iter().any(|k| k == shown.kind.key()) {
+            return;
+        }
+        let Some(out) = self.focused_output().cloned() else { return };
+        self.osd_serial += 1;
+        let serial = self.osd_serial;
+        match self.osd.as_mut().filter(|o| o.output == out.name) {
+            Some(o) => {
+                o.shown = shown;
+                o.serial = serial;
+                ctx.redraw(o.surface);
+            }
+            None => {
+                if let Some(o) = self.osd.take() {
+                    ctx.destroy(o.surface);
+                }
+                let out_h = self.view.monitors.iter().find(|m| m.name == out.name).map(|m| m.height as f32 / m.scale as f32).unwrap_or(1080.0);
+                let surface = ctx.create_layer(&out, &crate::osd::spec(out_h, self.cfg.osd.offset));
+                ctx.set_click_through(surface);
+                self.osd = Some(crate::osd::Osd { shown, surface, output: out.name.clone(), serial });
+            }
+        }
+        let timeout = Duration::from_millis(self.cfg.osd.timeout_ms.max(200));
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(timeout), move |_, _, shell| {
+            if shell.app.osd.as_ref().is_some_and(|o| o.serial == serial)
+                && let Some(o) = shell.app.osd.take()
+            {
+                shell.ctx.destroy(o.surface);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// `up`/`down` step by 5 %, a number sets a percentage. Applied via logind.
+    fn brightness(&mut self, ctx: &mut Ctx<Self>, arg: &str) -> String {
+        use services::brightness as bl;
+        let Some(b) = bl::read() else { return "error: no backlight".into() };
+        let value = match arg {
+            "up" => bl::step(&b, 5),
+            "down" => bl::step(&b, -5),
+            n => match n.trim_end_matches('%').parse::<u32>() {
+                Ok(p) => ((b.max as u64 * p.min(100) as u64) / 100).max(1) as u32,
+                Err(_) => return "error: usage: brightness up|down|<percent>".into(),
+            },
+        };
+        if let Some(s) = &self._services {
+            let b2 = bl::Backlight { name: b.name.clone(), cur: b.cur, max: b.max };
+            s.runtime().spawn(async move {
+                if let Err(e) = bl::set(&b2, value).await {
+                    log::warn!("brightness: {e}");
+                }
+            });
+        }
+        let frac = if b.max > 0 { value as f32 / b.max as f32 } else { 0.0 };
+        self.show_osd(ctx, crate::osd::Shown { kind: crate::osd::Kind::Brightness, value: frac, muted: false, mic_muted: false });
+        "ok".into()
+    }
+
+    /// Opens a picker on the focused output, or closes it if it is already open.
+    fn toggle_picker(&mut self, ctx: &mut Ctx<Self>, kind: Kind) -> String {
+        if self.popup.as_ref().is_some_and(|o| o.kind == kind && o.closing.is_none()) {
+            self.close_popup(ctx);
+            return "ok".into();
+        }
+        let focused = self.view.monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
+        let Some(bi) = self.bars.iter().position(|b| Some(&b.output.name) == focused.as_ref()).or((!self.bars.is_empty()).then_some(0)) else {
+            return "error: no bar".into();
+        };
+        self.open_popup(ctx, bi, kind, Rect::new(0.0, 0.0, 1.0, 1.0));
+        "ok".into()
     }
 
     /// Shows the oldest queued secret prompt unless one is already up.
@@ -628,7 +789,7 @@ impl ShellApp {
     fn refresh_popup(&mut self, ctx: &mut Ctx<Self>) {
         let m = model!(self, None);
         let Some(o) = self.popup.as_mut() else { return };
-        let w = popup::width(&o.kind, &o.st);
+        let w = popup::width(&o.kind, &o.st, &self.cfg);
         let width_changed = (w - o.w).abs() >= 1.0;
         o.w = w;
         let ch = popup::rebuild(o, &m, &mut ctx.text);
@@ -684,7 +845,8 @@ impl ShellApp {
         if !ev.pressed || o.closing.is_some() {
             return;
         }
-        let editing = matches!(o.kind, Kind::LabelEdit { .. } | Kind::Secret(_));
+        let picker = popup::is_picker(&o.kind);
+        let editing = picker || matches!(o.kind, Kind::LabelEdit { .. } | Kind::Secret(_));
         let secret = matches!(o.kind, Kind::Secret(_));
         let focus = o.focusables();
         let step = |o: &mut popup::Open, d: i32| {
@@ -710,7 +872,9 @@ impl ShellApp {
             Keysym::Tab => step(o, if ev.mods.shift { -1 } else { 1 }),
             Keysym::ISO_Left_Tab => step(o, -1),
             Keysym::Return | Keysym::KP_Enter => {
-                let action = if secret {
+                let action = if picker {
+                    o.sel.and_then(|s| focus.get(s)).or(focus.first()).map(|&i| o.hits[i].action.clone())
+                } else if secret {
                     Some(PAction::SecretSubmit)
                 } else if editing {
                     Some(PAction::LabelSave)
@@ -728,6 +892,10 @@ impl ShellApp {
                 } else {
                     o.st.input.pop();
                 }
+                if picker {
+                    o.sel = Some(0);
+                    o.scroll = 0.0;
+                }
             }
             _ if editing => {
                 if let Some(t) = ev.utf8.filter(|t| !t.chars().any(char::is_control)) {
@@ -735,6 +903,10 @@ impl ShellApp {
                         o.st.secret.push_str(&t);
                     } else {
                         o.st.input.push_str(&t);
+                    }
+                    if picker {
+                        o.sel = Some(0);
+                        o.scroll = 0.0;
                     }
                 }
             }
@@ -839,13 +1011,66 @@ impl ShellApp {
                 self.refresh_popup(ctx);
                 Ok(())
             }
-            PAction::Launch(id) => {
+            PAction::Launch(id) | PAction::LaunchAction { id, .. } => {
                 self.close_popup(ctx);
+                let idx = if let PAction::LaunchAction { idx, .. } = &action { Some(*idx) } else { None };
+                popup::picker::push_recent(&mut self.recent, id);
                 match self.apps.iter().find(|a| &a.id == id) {
-                    Some(a) if a.terminal => self.hypr.exec(&format!("{} -e {}", self.cfg.general.terminal, a.exec)),
-                    Some(a) => self.hypr.exec(&a.exec),
+                    Some(a) => {
+                        let exec = idx.and_then(|i| a.actions.get(i)).map_or(a.exec.as_str(), |x| x.exec.as_str());
+                        if a.terminal {
+                            self.hypr.exec(&format!("{} -e {}", self.cfg.general.terminal, exec))
+                        } else {
+                            self.hypr.exec(exec)
+                        }
+                    }
                     None => Ok(()),
                 }
+            }
+            PAction::PassType(entry) | PAction::PassCopy(entry) => {
+                let typing = matches!(action, PAction::PassType(_));
+                self.close_popup(ctx);
+                if let Some(s) = &self._services {
+                    let (entry, store) = (entry.clone(), services::pass::store_dir(&self.cfg.pass.store));
+                    // Wait for the dialog to go and focus to return before typing.
+                    let delay = Duration::from_millis(self.cfg.pass.type_delay_ms) + self.anim();
+                    s.runtime().spawn(async move {
+                        let r = if typing {
+                            services::pass::type_first_line(&entry, &store, delay).await
+                        } else {
+                            services::pass::copy_first_line(&entry, &store).await
+                        };
+                        if let Err(e) = r {
+                            log::warn!("pass {entry}: {e}");
+                        }
+                    });
+                }
+                Ok(())
+            }
+            PAction::ClipCopy(line) => {
+                self.close_popup(ctx);
+                if let Some(s) = &self._services {
+                    let line = line.clone();
+                    s.runtime().spawn(async move {
+                        if let Err(e) = services::clipboard::copy(&line).await {
+                            log::warn!("clipboard copy: {e}");
+                        }
+                    });
+                }
+                Ok(())
+            }
+            PAction::ClipDelete(line) => {
+                self.clip.retain(|e| &e.line != line);
+                if let Some(s) = svc {
+                    let line = line.clone();
+                    s.runtime().spawn(async move {
+                        if let Err(e) = services::clipboard::delete(&line).await {
+                            log::warn!("clipboard delete: {e}");
+                        }
+                    });
+                }
+                self.refresh_popup(ctx);
+                Ok(())
             }
             PAction::Rearrange(output) => {
                 self.close_popup(ctx);
@@ -1004,8 +1229,18 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 impl App for ShellApp {
-    fn shortcut(&mut self, _ctx: &mut Ctx<Self>, name: &str, pressed: bool) {
-        log::info!("shortcut shell42:{name} {}", if pressed { "pressed" } else { "released" });
+    fn shortcut(&mut self, ctx: &mut Ctx<Self>, name: &str, pressed: bool) {
+        log::debug!("shortcut shell42:{name} {}", if pressed { "pressed" } else { "released" });
+        if !pressed {
+            return;
+        }
+        let kind = match name {
+            "launcher" => Kind::Launcher,
+            "passmenu" => Kind::Pass,
+            "clipboard" => Kind::Clipboard,
+            _ => return,
+        };
+        self.toggle_picker(ctx, kind);
     }
 
     fn captured(&mut self, _ctx: &mut Ctx<Self>, token: u64, frame: Option<ui::Pixmap>) {
@@ -1063,6 +1298,8 @@ impl App for ShellApp {
     }
 
     fn output_added(&mut self, ctx: &mut Ctx<Self>, output: &OutputRef) {
+        self.outputs.retain(|o| o.wl != output.wl);
+        self.outputs.push(output.clone());
         if !self.cfg.bar.on_output(&output.name) {
             return;
         }
@@ -1078,6 +1315,12 @@ impl App for ShellApp {
             self.destroy_popup(ctx);
         }
         self.bars.retain(|b| b.output.wl != output.wl);
+        self.outputs.retain(|o| o.wl != output.wl);
+        if self.osd.as_ref().is_some_and(|o| o.output == output.name)
+            && let Some(o) = self.osd.take()
+        {
+            ctx.destroy(o.surface);
+        }
         if self.idle {
             self.set_idle(ctx, true);
         }
@@ -1085,6 +1328,10 @@ impl App for ShellApp {
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
         let anim = self.anim();
+        if let Some(o) = self.osd.as_ref().filter(|o| o.surface == id) {
+            crate::osd::paint(&o.shown, &self.cfg, text, canvas);
+            return;
+        }
         if let Some(o) = self.popup.as_ref().filter(|o| o.surface == id) {
             popup::paint(o, &self.cfg, text, canvas);
             return;

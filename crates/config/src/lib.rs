@@ -35,6 +35,69 @@ pub struct Config {
     pub volume: Volume,
     pub power: Power,
     pub commands: Commands,
+    pub osd: Osd,
+    pub launcher: Launcher,
+    pub clipboard: Clipboard,
+    pub pass: Pass,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Osd {
+    pub timeout_ms: u64,
+    /// Distance from the bottom edge as a fraction of the output height.
+    pub offset: f32,
+    /// Which changes pop an OSD: `volume`, `mic`, `brightness`, `capslock`.
+    pub kinds: Vec<String>,
+}
+
+impl Default for Osd {
+    fn default() -> Self {
+        Self { timeout_ms: 1000, offset: 0.2, kinds: ["volume", "mic", "brightness", "capslock"].map(String::from).to_vec() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Launcher {
+    pub width: u32,
+    pub max_results: usize,
+    pub show_actions: bool,
+    /// Desktop ids pinned to the top of the empty query.
+    pub favorites: Vec<String>,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self { width: 600, max_results: 10, show_actions: true, favorites: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clipboard {
+    pub max_items: usize,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self { max_items: 200 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pass {
+    /// Empty = `$PASSWORD_STORE_DIR` or `~/.password-store`.
+    pub store: String,
+    /// Wait after the picker closes so focus is back on the target window.
+    pub type_delay_ms: u64,
+}
+
+impl Default for Pass {
+    fn default() -> Self {
+        Self { store: String::new(), type_delay_ms: 150 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

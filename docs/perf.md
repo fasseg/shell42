@@ -9,6 +9,7 @@ Measured on 3 outputs (2× 2560x1440, 1× 3072x1920), release build, all default
 | M1 | 39.4 MB | 0.43 % | all bar items + services; CPU graph repaints 1/s on every bar |
 | M2 | 41.0 MB | 0.50 % | + popups, Logi Bolt poll; CPU popup open: 42.4 MB, 0.85 % |
 | M3 | 41.8 MB | 0.53 % | + Wi-Fi APs, secret agent, BlueZ, idle inhibit; network popup open (AP watch): 42.3 MB, 0.53 % |
+| M4 | 43.7 MB | 0.76–0.96 % | + OSD, launcher, clipboard, passmenu; launcher open 46.0 MB, back to 44.6 MB after close. CPU measured while a terminal title kept changing (Hyprland title events → bar resync) |
 
 Idle CPU = `/proc/<pid>/stat` utime+stime delta over 30 s.
 Most of the M1 idle cost is the 1 s CPU graph repaint; `cpu.fast_ms` trades it off.

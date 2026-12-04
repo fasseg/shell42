@@ -36,6 +36,9 @@ pub fn build(kind: &Kind, m: &Model, st: &mut State, u: &mut Ui) {
         Kind::Bluetooth => bluetooth(m, u),
         Kind::Idle => idle(m, u),
         Kind::Secret(r) => secret(r, st, u),
+        Kind::Launcher => super::picker::launcher(m, st, u),
+        Kind::Clipboard => super::picker::clipboard(m, st, u),
+        Kind::Pass => super::picker::pass(m, st, u),
     }
 }
 

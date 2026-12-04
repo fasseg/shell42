@@ -13,6 +13,7 @@ config = { version = "0.1.0", path = "../config" }
 env_logger = "0.11.12"
 hypr = { version = "0.1.0", path = "../hypr" }
 log = "0.4.35"
+nucleo-matcher = "0.3.1"
 serde_json = "1.0.154"
 services = { version = "0.1.0", path = "../services" }
 ui = { version = "0.1.0", path = "../ui" }

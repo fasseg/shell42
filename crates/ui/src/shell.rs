@@ -261,6 +261,18 @@ impl<A: App> Ctx<A> {
         }
     }
 
+    /// Makes `id` ignore pointer input (clicks fall through).
+    pub fn set_click_through(&mut self, id: SurfaceId) {
+        let Some(s) = self.surfaces.iter().find(|s| s.id == id) else { return };
+        match smithay_client_toolkit::compositor::Region::new(&self.compositor) {
+            Ok(r) => {
+                s.layer.wl_surface().set_input_region(Some(r.wl_region()));
+                s.layer.commit();
+            }
+            Err(e) => log::warn!("input region: {e}"),
+        }
+    }
+
     /// Inhibits idling while `id` is mapped. False if the compositor lacks the protocol.
     pub fn set_idle_inhibit(&mut self, id: SurfaceId, on: bool) -> bool {
         let Some(mgr) = &self.idle_mgr else { return false };
