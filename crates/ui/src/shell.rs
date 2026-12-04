@@ -72,6 +72,9 @@ pub struct LayerSpec {
     /// top, right, bottom, left.
     pub margin: (i32, i32, i32, i32),
     pub keyboard: KeyboardMode,
+    /// Uniform colour: painted into a 1×1 buffer stretched by the viewport (saves memory
+    /// for full-output shields/backdrops).
+    pub solid: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +141,7 @@ struct Surface {
     frame_pending: bool,
     /// Repaint on every frame until then.
     animate_until: Option<Instant>,
+    solid: bool,
     pool: Option<SlotPool>,
 }
 
@@ -224,6 +228,7 @@ impl<A: App> Ctx<A> {
             dirty: true,
             frame_pending: false,
             animate_until: None,
+            solid: spec.solid,
             pool: None,
         });
         id
@@ -404,7 +409,9 @@ impl<A: App> Shell<A> {
         let s = &mut surfaces[i];
         let scale = s.scale120 as f32 / 120.0;
         let int_scale = if s.viewport.is_some() { 1 } else { s.scale120.div_ceil(120).max(1) as i32 };
-        let (bw, bh) = if s.viewport.is_some() {
+        let (bw, bh) = if s.solid && s.viewport.is_some() {
+            (1, 1)
+        } else if s.viewport.is_some() {
             ((s.size.0 as f32 * scale).round() as u32, (s.size.1 as f32 * scale).round() as u32)
         } else {
             (s.size.0 * int_scale as u32, s.size.1 * int_scale as u32)
@@ -433,7 +440,14 @@ impl<A: App> Shell<A> {
             };
         data.fill(0);
         let Some(pm) = PixmapMut::from_bytes(data, bw, bh) else { return };
-        let mut canvas = Canvas::new(pm, if s.viewport.is_some() { scale } else { int_scale as f32 });
+        let canvas_scale = if s.solid && s.viewport.is_some() {
+            1.0 / s.size.0.max(1) as f32
+        } else if s.viewport.is_some() {
+            scale
+        } else {
+            int_scale as f32
+        };
+        let mut canvas = Canvas::new(pm, canvas_scale);
         self.app.draw(text, s.id, &mut canvas);
 
         let wl = s.layer.wl_surface();

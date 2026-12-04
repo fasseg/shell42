@@ -120,6 +120,7 @@ pub fn layer_spec(cfg: &Config) -> LayerSpec {
         exclusive_zone: cfg.bar.height as i32,
         margin: (0, 0, 0, 0),
         keyboard: KeyboardMode::None,
+        solid: false,
     }
 }
 

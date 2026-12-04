@@ -58,6 +58,7 @@ pub fn spec(cfg: &config::Config, x: f32, w: f32, h: f32) -> LayerSpec {
         exclusive_zone: 0,
         margin,
         keyboard: KeyboardMode::None,
+        solid: false,
     }
 }
 

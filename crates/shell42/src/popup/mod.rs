@@ -268,6 +268,7 @@ pub fn dialog_spec(w: f32, h: f32) -> LayerSpec {
         exclusive_zone: -1,
         margin: (0, 0, 0, 0),
         keyboard: KeyboardMode::Exclusive,
+        solid: false,
     }
 }
 
@@ -284,6 +285,7 @@ pub fn popup_spec(cfg: &config::Config, x: f32, w: f32, h: f32) -> LayerSpec {
         exclusive_zone: 0,
         margin: (0, 0, 0, x.round() as i32),
         keyboard: KeyboardMode::Exclusive,
+        solid: false,
     }
 }
 
@@ -296,6 +298,7 @@ pub fn shield_spec(dialog: bool) -> LayerSpec {
         exclusive_zone: if dialog { -1 } else { 0 },
         margin: (0, 0, 0, 0),
         keyboard: KeyboardMode::None,
+        solid: true,
     }
 }
 

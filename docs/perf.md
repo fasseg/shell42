@@ -7,6 +7,10 @@ Measured on 3 outputs (2× 2560x1440, 1× 3072x1920), release build, all default
 | QML baseline | ~6 × 180 MB | — | 6 `qs` processes |
 | M0 | 23.6 MB | 0 % | static bar, no services |
 | M1 | 39.4 MB | 0.43 % | all bar items + services; CPU graph repaints 1/s on every bar |
+| M2 | 41.0 MB | 0.50 % | + popups, Logi Bolt poll; CPU popup open: 42.4 MB, 0.85 % |
 
 Idle CPU = `/proc/<pid>/stat` utime+stime delta over 30 s.
 Most of the M1 idle cost is the 1 s CPU graph repaint; `cpu.fast_ms` trades it off.
+
+Popup shields/backdrops use a 1×1 buffer stretched by `wp_viewport` (`LayerSpec::solid`);
+a full-output transparent buffer cost ~15 MB per open popup.
