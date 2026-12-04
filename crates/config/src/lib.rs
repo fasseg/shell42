@@ -39,6 +39,36 @@ pub struct Config {
     pub launcher: Launcher,
     pub clipboard: Clipboard,
     pub pass: Pass,
+    pub notifications: Notifications,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Corner {
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub position: Corner,
+    pub width: u32,
+    pub max_visible: usize,
+    /// Used when the sender asks for the server default (-1).
+    pub default_timeout_ms: u64,
+    /// Entries kept in the center (and on disk).
+    pub history: usize,
+    /// Do not disturb: only critical notifications pop up.
+    pub dnd: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self { position: Corner::TopRight, width: 380, max_visible: 5, default_timeout_ms: 5000, history: 100, dnd: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,11 +200,13 @@ pub struct BatteryCfg {
     pub warn: f64,
     /// Percent at or below which the bar turns red.
     pub crit: f64,
+    /// Notify when discharging past `warn`/`crit`.
+    pub notify: bool,
 }
 
 impl Default for BatteryCfg {
     fn default() -> Self {
-        Self { warn: 20.0, crit: 10.0 }
+        Self { warn: 20.0, crit: 10.0, notify: true }
     }
 }
 

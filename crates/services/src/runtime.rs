@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{audio, bluetooth, clipboard, claude, logi, network, nm_agent, power, profiles, smetrics, tray};
+use crate::{audio, bluetooth, clipboard, claude, logi, network, nm_agent, notify, power, profiles, smetrics, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,10 @@ pub enum Update {
     SecretDone(u64),
     Profiles(profiles::Profiles),
     Clipboard(Vec<clipboard::Entry>),
+    /// A new or replacing notification.
+    Notify(notify::Notif),
+    /// A client closed a notification.
+    NotifyClose(u32),
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
@@ -40,6 +44,7 @@ pub struct Services {
     net_watch: Arc<network::Watch>,
     secrets: Arc<nm_agent::Pending>,
     nm_conn: Arc<tokio::sync::OnceCell<zbus::Connection>>,
+    notifier: notify::Notifier,
     sink: Sink,
 }
 
@@ -73,6 +78,8 @@ impl Services {
             .enable_all()
             .build()?;
         let handle = rt.handle().clone();
+        let notifier = notify::Notifier::new(handle.clone());
+        let nf = notifier.clone();
         let own_sink = sink.clone();
         std::thread::Builder::new().name("services-rt".into()).spawn(move || {
             rt.block_on(async move {
@@ -80,6 +87,7 @@ impl Services {
                 tokio::spawn(supervise("networkmanager", sink.clone(), move |s| network::run(s, nw.clone())));
                 tokio::spawn(supervise("secret-agent", sink.clone(), move |s| nm_agent::run(s, sp.clone())));
                 tokio::spawn(supervise("power-profiles", sink.clone(), profiles::run));
+                tokio::spawn(supervise("notifications", sink.clone(), move |s| notify::run(s, nf.clone())));
                 tokio::spawn(logi::run(sink.clone(), lt, Duration::from_secs(300)));
                 if bt_on {
                     tokio::spawn(supervise("bluez", sink.clone(), move |s| bluetooth::run(s, bt_rx.clone())));
@@ -96,7 +104,7 @@ impl Services {
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, net_watch, secrets, nm_conn: Default::default(), sink: own_sink, bt: bt_tx })
+        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, net_watch, secrets, nm_conn: Default::default(), notifier, sink: own_sink, bt: bt_tx })
     }
 
     /// Applies a NetworkManager change over D-Bus (fire and forget).
@@ -122,6 +130,16 @@ impl Services {
                 Err(e) => log::warn!("cliphist: {e}"),
             }
         });
+    }
+
+    /// Tells the client a notification closed (expired, dismissed); no-op before the server runs.
+    pub fn notify_closed(&self, id: u32, reason: notify::CloseReason) {
+        self.notifier.closed(id, reason);
+    }
+
+    /// Tells the client an action was invoked ("default" = clicked).
+    pub fn notify_action(&self, id: u32, key: &str) {
+        self.notifier.action(id, key);
     }
 
     /// Reads access points while `on` (the network popup is open).

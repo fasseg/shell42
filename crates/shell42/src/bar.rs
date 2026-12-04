@@ -108,6 +108,9 @@ pub struct Model<'a> {
     pub recent: &'a [String],
     pub clip: &'a [services::clipboard::Entry],
     pub pass: &'a [String],
+    /// Notification history, oldest first.
+    pub notif: &'a [services::notify::Notif],
+    pub notif_images: &'a std::collections::HashMap<u32, Rc<Pixmap>>,
     pub tray: &'a [services::tray::Item],
     pub apps: &'a [services::apps::App],
     pub icons: &'a IconCache,
@@ -479,6 +482,21 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             if m.net.vpn_active() {
                 let f = Font::new(&m.cfg.general.icon_font, 10.0);
                 pill.segs.push(Seg::Badge(p.text.layout("\u{f0582}", &f), t.green));
+            }
+        }
+        "notifications" => {
+            pill.action = Action::Popup(Kind::Notifications);
+            let dnd = m.cfg.notifications.dnd;
+            let g = match (dnd, m.notif.is_empty()) {
+                (true, _) => "\u{f009b}",
+                (false, true) => "\u{f009a}",
+                (false, false) => "\u{f116b}",
+            };
+            let l = p.icon(g);
+            pill.segs.push(Seg::Text(l, if dnd { t.fg_muted } else { t.fg }));
+            if !m.notif.is_empty() {
+                pill.gap = 6.0;
+                pill.segs.push(p.text_seg(&m.notif.len().min(99).to_string(), t.fg_muted));
             }
         }
         "bluetooth" => {

@@ -41,6 +41,7 @@ pub enum Kind {
     Launcher,
     Clipboard,
     Pass,
+    Notifications,
 }
 
 impl Kind {
@@ -66,6 +67,7 @@ impl Kind {
             "launcher" => Self::Launcher,
             "clipboard" => Self::Clipboard,
             "passmenu" => Self::Pass,
+            "notifications" => Self::Notifications,
             "logout" => Self::Confirm(Confirm::Logout),
             "reboot" => Self::Confirm(Confirm::Reboot),
             "poweroff" => Self::Confirm(Confirm::Poweroff),
@@ -147,6 +149,11 @@ pub enum PAction {
     /// Raw cliphist line.
     ClipCopy(String),
     ClipDelete(String),
+    NotifDefault(u32),
+    NotifAction(u32, String),
+    NotifDismiss(u32),
+    NotifClearAll,
+    Dnd,
 }
 
 /// Per-popup mutable state that survives rebuilds.
@@ -286,6 +293,7 @@ pub fn width(kind: &Kind, st: &State, cfg: &config::Config) -> f32 {
         Kind::Power => 200.0,
         Kind::Workspaces | Kind::Idle => 300.0,
         Kind::Network => 340.0,
+        Kind::Notifications => cfg.notifications.width.max(200) as f32 + 20.0,
          _ => WIDTH_DEFAULT,
     }
 }

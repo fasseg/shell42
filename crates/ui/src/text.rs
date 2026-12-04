@@ -1,4 +1,4 @@
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight};
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -44,7 +44,8 @@ pub struct TextLayout {
 pub struct TextEngine {
     fs: FontSystem,
     glyphs: SwashCache,
-    layouts: HashMap<(String, Font), Rc<TextLayout>>,
+    /// Key: text, font, wrap width (centi-px, 0 = none), max lines (0 = all).
+    layouts: HashMap<(String, Font, u32, u8), Rc<TextLayout>>,
 }
 
 const MAX_LAYOUTS: usize = 1024;
@@ -61,7 +62,16 @@ impl TextEngine {
     }
 
     pub fn layout(&mut self, text: &str, font: &Font) -> Rc<TextLayout> {
-        let key = (text.to_owned(), font.clone());
+        self.layout_ex(text, font, None, 0)
+    }
+
+    /// Word-wrapped to `width`, at most `max_lines` lines (0 = unlimited).
+    pub fn layout_wrapped(&mut self, text: &str, font: &Font, width: f32, max_lines: u8) -> Rc<TextLayout> {
+        self.layout_ex(text, font, Some(width.max(1.0)), max_lines)
+    }
+
+    fn layout_ex(&mut self, text: &str, font: &Font, width: Option<f32>, max_lines: u8) -> Rc<TextLayout> {
+        let key = (text.to_owned(), font.clone(), width.map_or(0, |w| (w * 100.0) as u32), max_lines);
         if let Some(l) = self.layouts.get(&key) {
             return l.clone();
         }
@@ -70,7 +80,9 @@ impl TextEngine {
         }
         let size = font.size();
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, (size * 1.25).ceil()));
-        buffer.set_size(None, None);
+        let line_h = (size * 1.25).ceil();
+        buffer.set_wrap(if width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+        buffer.set_size(width, (max_lines > 0).then_some(line_h * max_lines as f32));
         let attrs = Attrs::new().family(Family::Name(&font.family)).weight(Weight(font.weight));
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fs, false);

@@ -39,6 +39,7 @@ pub fn build(kind: &Kind, m: &Model, st: &mut State, u: &mut Ui) {
         Kind::Launcher => super::picker::launcher(m, st, u),
         Kind::Clipboard => super::picker::clipboard(m, st, u),
         Kind::Pass => super::picker::pass(m, st, u),
+        Kind::Notifications => crate::notifications::center(m, u),
     }
 }
 
@@ -559,7 +560,7 @@ fn status_row(u: &mut Ui, icon: &str, name: &str, detail: Option<&str>, state: &
 }
 
 /// Section header with a switch on the right.
-fn switch_header(u: &mut Ui, title: &str, on: bool, action: PAction) {
+pub fn switch_header(u: &mut Ui, title: &str, on: bool, action: PAction) {
     let t = u.t;
     let f = u.bold.clone();
     let l = u.lay(title, &f);

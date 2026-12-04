@@ -35,6 +35,8 @@ macro_rules! model {
             recent: &$s.recent,
             clip: &$s.clip,
             pass: &$s.pass_entries,
+            notif: &$s.history,
+            notif_images: &$s.notif_images,
             tray: &$s.tray,
             apps: &$s.apps,
             icons: &$s.icons,
@@ -87,6 +89,16 @@ pub struct ShellApp {
     recent: Vec<String>,
     clip: Vec<services::clipboard::Entry>,
     pass_entries: Vec<String>,
+    /// Notification history, oldest first.
+    history: Vec<services::notify::Notif>,
+    notif_images: std::collections::HashMap<u32, std::rc::Rc<ui::Pixmap>>,
+    stack: Option<crate::notifications::Stack>,
+    notif_serial: u64,
+    history_save_pending: bool,
+    /// Last battery alert level (0 none, 1 warn, 2 crit) and temperature alert state.
+    battery_alert: u8,
+    temp_alert: bool,
+    internal_next: u32,
     /// Secret prompts waiting behind the open one.
     secrets: std::collections::VecDeque<services::nm_agent::SecretRequest>,
     tray: Vec<services::tray::Item>,
@@ -107,6 +119,14 @@ impl ShellApp {
         sampler.sensor = Some(cfg.temperature.sensor.clone());
         let mut sys = SysStats::default();
         sampler.init(&mut sys);
+        // Restored entries' senders are gone: move them to the internal id range so new
+        // D-Bus ids (which restart at 1) never collide with them.
+        let mut history = crate::notifications::load_history();
+        let mut internal_next = crate::notifications::INTERNAL_BASE;
+        for n in &mut history {
+            internal_next += 1;
+            n.id = internal_next;
+        }
         Self {
             hypr,
             view: HyprView::default(),
@@ -131,6 +151,14 @@ impl ShellApp {
             recent: popup::picker::load_recent(),
             clip: Vec::new(),
             pass_entries: Vec::new(),
+            history,
+            notif_images: Default::default(),
+            stack: None,
+            notif_serial: 0,
+            history_save_pending: false,
+            battery_alert: 0,
+            temp_alert: false,
+            internal_next,
             tray: Vec::new(),
             apps: Vec::new(),
             icons: Default::default(),
@@ -187,7 +215,18 @@ impl ShellApp {
             Msg::ConfigChanged => self.reload(ctx),
             Msg::Service(u) => {
                 match u {
-                    services::Update::Power(p) => self.power = p,
+                    services::Update::Power(p) => {
+                        self.power = p;
+                        self.check_battery(ctx);
+                    }
+                    services::Update::Notify(n) => {
+                        self.on_notify(ctx, n);
+                        return;
+                    }
+                    services::Update::NotifyClose(id) => {
+                        self.notif_remove(ctx, id, None);
+                        return;
+                    }
                     services::Update::Network(n) => self.net = n,
                     services::Update::Claude(c) => self.claude = c,
                     services::Update::Smetrics(s) => self.smetrics = s,
@@ -289,6 +328,27 @@ impl ShellApp {
                 "ok".into()
             }
             ["brightness", arg] => self.brightness(ctx, arg),
+            ["notifications"] => {
+                if self.popup.as_ref().is_some_and(|o| o.kind == Kind::Notifications && o.closing.is_none()) {
+                    self.close_popup(ctx);
+                    return "ok".into();
+                }
+                self.command(ctx, "popup notifications")
+            }
+            ["dnd", rest @ ..] => {
+                let on = match rest {
+                    ["on"] => true,
+                    ["off"] => false,
+                    [] | ["toggle"] => !self.cfg.notifications.dnd,
+                    _ => return "error: usage: dnd [on|off|toggle]".into(),
+                };
+                self.set_dnd(ctx, on);
+                (if on { "on" } else { "off" }).into()
+            }
+            ["notify-clear"] => {
+                self.notif_clear(ctx);
+                "ok".into()
+            }
             ["idle", rest @ ..] => {
                 let on = match rest {
                     ["on"] => true,
@@ -411,6 +471,7 @@ impl ShellApp {
             let app = &mut shell.app;
             let before = app.sys.temp.map(|t| t.round());
             app.sampler.slow(&mut app.sys);
+            app.check_temperature(&mut shell.ctx);
             if app.sys.temp.map(|t| t.round()) != before {
                 app.redraw_bars(&mut shell.ctx);
             }
@@ -672,6 +733,251 @@ impl ShellApp {
                 }
             }
         }
+    }
+
+    fn on_notify(&mut self, ctx: &mut Ctx<Self>, mut n: services::notify::Notif) {
+        use services::notify::Urgency;
+        match n.image.take().and_then(|i| crate::notifications::pixmap(&i)) {
+            Some(pm) => {
+                self.notif_images.insert(n.id, pm);
+            }
+            None => {
+                self.notif_images.remove(&n.id);
+            }
+        }
+        self.history.retain(|h| h.id != n.id);
+        let critical = n.urgency == Urgency::Critical;
+        let timeout = match n.timeout_ms {
+            0 => None,
+            _ if critical && n.timeout_ms < 0 => None,
+            t if t < 0 => Some(Duration::from_millis(self.cfg.notifications.default_timeout_ms)),
+            t => Some(Duration::from_millis(t as u64)),
+        };
+        let id = n.id;
+        self.history.push(n);
+        let max = self.cfg.notifications.history.max(1);
+        while self.history.len() > max {
+            let old = self.history.remove(0);
+            self.notif_images.remove(&old.id);
+        }
+        if !self.cfg.notifications.dnd || critical {
+            self.stack_show(ctx, id, timeout);
+        }
+        self.history_changed(ctx);
+    }
+
+    /// Shell-originated notification (battery, temperature).
+    fn notify_internal(&mut self, ctx: &mut Ctx<Self>, summary: &str, body: &str, critical: bool) {
+        use services::notify::{Notif, Urgency};
+        self.internal_next = self.internal_next.wrapping_add(1).max(crate::notifications::INTERNAL_BASE);
+        let n = Notif {
+            id: self.internal_next,
+            app_name: "shell42".into(),
+            icon: String::new(),
+            summary: summary.into(),
+            body: body.into(),
+            actions: Vec::new(),
+            urgency: if critical { Urgency::Critical } else { Urgency::Normal },
+            image: None,
+            desktop_entry: String::new(),
+            timeout_ms: -1,
+            transient: false,
+            resident: false,
+            time: chrono::Local::now().timestamp(),
+        };
+        self.on_notify(ctx, n);
+    }
+
+    fn check_battery(&mut self, ctx: &mut Ctx<Self>) {
+        use services::power::ChargeState;
+        let Some(b) = self.power.laptop.as_ref() else { return };
+        let (warn, crit, notify) = (self.cfg.battery.warn, self.cfg.battery.crit, self.cfg.battery.notify);
+        let discharging = self.power.on_battery && !matches!(b.state, ChargeState::Charging | ChargeState::Full);
+        let level = match b.percentage {
+            p if discharging && p <= crit => 2,
+            p if discharging && p <= warn => 1,
+            _ => 0,
+        };
+        let pct = b.percentage;
+        if level > self.battery_alert && notify {
+            let critical = level == 2;
+            let summary = if critical { "Battery critically low" } else { "Battery low" };
+            self.notify_internal(ctx, summary, &format!("{pct:.0}% remaining — plug in the charger."), critical);
+        }
+        // Re-arm once charging or well above the warning level.
+        if level == 0 && (!discharging || pct > warn + 2.0) {
+            self.battery_alert = 0;
+        } else {
+            self.battery_alert = self.battery_alert.max(level);
+        }
+    }
+
+    fn check_temperature(&mut self, ctx: &mut Ctx<Self>) {
+        let Some(t) = self.sys.temp else { return };
+        let c = &self.cfg.temperature;
+        if !self.temp_alert && t >= c.crit {
+            self.temp_alert = true;
+            self.notify_internal(ctx, "High temperature", &format!("CPU at {t:.0}°C."), true);
+        } else if self.temp_alert && t < c.warn {
+            self.temp_alert = false;
+        }
+    }
+
+    fn history_changed(&mut self, ctx: &mut Ctx<Self>) {
+        self.redraw_bars(ctx);
+        if self.popup.as_ref().is_some_and(|o| o.kind == Kind::Notifications) {
+            self.refresh_popup(ctx);
+        }
+        if self.history_save_pending {
+            return;
+        }
+        self.history_save_pending = true;
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, shell| {
+            shell.app.history_save_pending = false;
+            let keep: Vec<_> = shell.app.history.iter().filter(|n| !n.transient).cloned().collect();
+            crate::notifications::save_history(&keep);
+            TimeoutAction::Drop
+        });
+    }
+
+    fn stack_show(&mut self, ctx: &mut Ctx<Self>, id: u32, timeout: Option<Duration>) {
+        self.notif_serial += 1;
+        let serial = self.notif_serial;
+        if self.stack.is_none() {
+            let Some(out) = self.focused_output().cloned() else { return };
+            let surface = ctx.create_layer(&out, &crate::notifications::spec(&self.cfg, 1.0));
+            self.stack = Some(crate::notifications::Stack { surface, output: out.name.clone(), popups: Vec::new(), ops: Vec::new(), hits: Vec::new(), h: 1.0, pointer: None });
+        }
+        let Some(st) = self.stack.as_mut() else { return };
+        st.popups.retain(|p| p.id != id);
+        st.popups.insert(0, crate::notifications::Popup { id, serial, hovered: false });
+        st.popups.truncate(self.cfg.notifications.max_visible.max(1));
+        self.stack_refresh(ctx);
+        if let Some(d) = timeout {
+            self.arm_expiry(ctx, id, serial, d);
+        }
+    }
+
+    /// Hides popup `id` after `d` unless it was replaced; hovering postpones it.
+    fn arm_expiry(&mut self, ctx: &mut Ctx<Self>, id: u32, serial: u64, d: Duration) {
+        let _ = ctx.loop_handle().insert_source(Timer::from_duration(d), move |_, _, shell| {
+            let app = &mut shell.app;
+            let Some(p) = app.stack.as_ref().and_then(|s| s.popups.iter().find(|p| p.id == id && p.serial == serial)) else {
+                return TimeoutAction::Drop;
+            };
+            if p.hovered {
+                return TimeoutAction::ToDuration(Duration::from_secs(1));
+            }
+            if let Some(s) = app.stack.as_mut() {
+                s.popups.retain(|p| p.id != id);
+            }
+            if app.history.iter().any(|n| n.id == id && n.transient) {
+                app.notif_remove(&mut shell.ctx, id, Some(services::notify::CloseReason::Expired));
+            } else {
+                app.stack_refresh(&mut shell.ctx);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    fn stack_refresh(&mut self, ctx: &mut Ctx<Self>) {
+        let m = model!(self, None);
+        let Some(st) = self.stack.as_mut() else { return };
+        st.popups.retain(|p| self.history.iter().any(|n| n.id == p.id));
+        if st.popups.is_empty() {
+            ctx.destroy(st.surface);
+            self.stack = None;
+            return;
+        }
+        let old = st.h;
+        let h = crate::notifications::rebuild(st, &m, &self.history, &self.notif_images, &mut ctx.text);
+        if (h - old).abs() >= 0.5 {
+            ctx.set_size(st.surface, self.cfg.notifications.width.max(200), h.round() as u32);
+        }
+        ctx.redraw(st.surface);
+    }
+
+    /// Drops a notification everywhere; `reason` = tell the sender (closed by us).
+    fn notif_remove(&mut self, ctx: &mut Ctx<Self>, id: u32, reason: Option<services::notify::CloseReason>) {
+        let had = self.history.iter().any(|n| n.id == id);
+        self.history.retain(|n| n.id != id);
+        self.notif_images.remove(&id);
+        if let (Some(r), Some(s)) = (reason, &self._services)
+            && id < crate::notifications::INTERNAL_BASE
+        {
+            s.notify_closed(id, r);
+        }
+        self.stack_refresh(ctx);
+        if had {
+            self.history_changed(ctx);
+        }
+    }
+
+    fn notif_clear(&mut self, ctx: &mut Ctx<Self>) {
+        let ids: Vec<u32> = self.history.iter().map(|n| n.id).collect();
+        for id in ids {
+            self.notif_remove(ctx, id, Some(services::notify::CloseReason::Dismissed));
+        }
+    }
+
+    /// Runs action `key` (if the sender offered it), then dismisses unless resident.
+    fn notif_invoke(&mut self, ctx: &mut Ctx<Self>, id: u32, key: &str) {
+        let Some(n) = self.history.iter().find(|n| n.id == id) else { return };
+        let offered = n.actions.iter().any(|(k, _)| k == key);
+        let resident = n.resident;
+        if offered {
+            if let Some(s) = &self._services
+                && id < crate::notifications::INTERNAL_BASE
+            {
+                s.notify_action(id, key);
+            }
+            if !resident {
+                self.notif_remove(ctx, id, Some(services::notify::CloseReason::Dismissed));
+            }
+            if self.popup.as_ref().is_some_and(|o| o.kind == Kind::Notifications) {
+                self.close_popup(ctx);
+            }
+        } else if let Some(s) = self.stack.as_mut() {
+            // No default action: clicking just hides the popup (it stays in the center).
+            s.popups.retain(|p| p.id != id);
+            self.stack_refresh(ctx);
+        }
+    }
+
+    fn set_dnd(&mut self, ctx: &mut Ctx<Self>, on: bool) {
+        self.cfg.notifications.dnd = on;
+        if let Err(e) = config::edit::set(&config::config_path(), &["notifications", "dnd"], on) {
+            log::warn!("dnd: {e}");
+        }
+        self.redraw_bars(ctx);
+        self.refresh_popup(ctx);
+    }
+
+    fn stack_pointer(&mut self, ctx: &mut Ctx<Self>, ev: PointerEvent) {
+        let Some(st) = self.stack.as_mut() else { return };
+        match ev.kind {
+            PointerKind::Enter | PointerKind::Motion => st.pointer = Some(ev.pos),
+            PointerKind::Leave => st.pointer = None,
+            PointerKind::Press(ui::button::LEFT) => {
+                if let Some(a) = crate::notifications::hit_at(st, ev.pos).map(|h| h.action.clone()) {
+                    self.popup_action(ctx, a, None);
+                }
+                return;
+            }
+            PointerKind::Press(ui::button::RIGHT) => {
+                if let Some(id) = crate::notifications::card_at(st, ev.pos) {
+                    st.popups.retain(|p| p.id != id);
+                    self.stack_refresh(ctx);
+                }
+                return;
+            }
+            _ => return,
+        }
+        let hovered = st.pointer.and_then(|p| crate::notifications::card_at(st, p));
+        for p in &mut st.popups {
+            p.hovered = Some(p.id) == hovered;
+        }
+        self.stack_refresh(ctx);
     }
 
     fn focused_output(&self) -> Option<&OutputRef> {
@@ -1197,6 +1503,26 @@ impl ShellApp {
                 }
                 Ok(())
             }
+            PAction::NotifDefault(id) => {
+                self.notif_invoke(ctx, *id, "default");
+                Ok(())
+            }
+            PAction::NotifAction(id, key) => {
+                self.notif_invoke(ctx, *id, key);
+                Ok(())
+            }
+            PAction::NotifDismiss(id) => {
+                self.notif_remove(ctx, *id, Some(services::notify::CloseReason::Dismissed));
+                Ok(())
+            }
+            PAction::NotifClearAll => {
+                self.notif_clear(ctx);
+                Ok(())
+            }
+            PAction::Dnd => {
+                self.set_dnd(ctx, !self.cfg.notifications.dnd);
+                Ok(())
+            }
             PAction::ReloadConfig => {
                 self.reload(ctx);
                 Ok(())
@@ -1238,6 +1564,10 @@ impl App for ShellApp {
             "launcher" => Kind::Launcher,
             "passmenu" => Kind::Pass,
             "clipboard" => Kind::Clipboard,
+            "notifications" => {
+                self.command(ctx, "notifications");
+                return;
+            }
             _ => return,
         };
         self.toggle_picker(ctx, kind);
@@ -1316,6 +1646,11 @@ impl App for ShellApp {
         }
         self.bars.retain(|b| b.output.wl != output.wl);
         self.outputs.retain(|o| o.wl != output.wl);
+        if self.stack.as_ref().is_some_and(|s| s.output == output.name)
+            && let Some(s) = self.stack.take()
+        {
+            ctx.destroy(s.surface);
+        }
         if self.osd.as_ref().is_some_and(|o| o.output == output.name)
             && let Some(o) = self.osd.take()
         {
@@ -1328,6 +1663,11 @@ impl App for ShellApp {
 
     fn draw(&mut self, text: &mut TextEngine, id: SurfaceId, canvas: &mut ui::Canvas) {
         let anim = self.anim();
+        if let Some(s) = self.stack.as_ref().filter(|s| s.surface == id) {
+            canvas.clear(ui::Color::rgba(0, 0, 0, 0));
+            popup::ui::paint_ops(&s.ops, canvas, text);
+            return;
+        }
         if let Some(o) = self.osd.as_ref().filter(|o| o.surface == id) {
             crate::osd::paint(&o.shown, &self.cfg, text, canvas);
             return;
@@ -1361,6 +1701,9 @@ impl App for ShellApp {
     }
 
     fn pointer(&mut self, ctx: &mut Ctx<Self>, ev: PointerEvent) {
+        if self.stack.as_ref().is_some_and(|s| s.surface == ev.surface) {
+            return self.stack_pointer(ctx, ev);
+        }
         if self.popup.as_ref().is_some_and(|o| o.surface == ev.surface || o.shield == ev.surface) {
             return self.popup_pointer(ctx, ev);
         }

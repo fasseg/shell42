@@ -10,6 +10,7 @@ pub mod labels;
 pub mod logi;
 pub mod network;
 pub mod nm_agent;
+pub mod notify;
 pub mod pass;
 pub mod power;
 pub mod profiles;
