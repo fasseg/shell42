@@ -50,6 +50,11 @@ fn daemon() -> anyhow::Result<()> {
     if control::send("ping").is_ok() {
         anyhow::bail!("shell42 is already running");
     }
+    match config::migrate::panel_settings(&config::config_dir()) {
+        Ok(true) => log::info!("imported hidden bar items from panel-settings.json"),
+        Ok(false) => {}
+        Err(e) => log::warn!("panel-settings.json import: {e}"),
+    }
     let path = config::config_path();
     let cfg = config::Config::load(&path).unwrap_or_else(|e| {
         log::error!("{e}; using defaults");

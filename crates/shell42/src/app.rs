@@ -314,6 +314,7 @@ impl ShellApp {
             }
             ["launcher"] => self.toggle_picker(ctx, Kind::Launcher),
             ["passmenu"] => self.toggle_picker(ctx, Kind::Pass),
+            ["settings"] => self.toggle_picker(ctx, Kind::Prefs),
             ["clipboard"] => self.toggle_picker(ctx, Kind::Clipboard),
             ["clipboard", "wipe"] => {
                 if let Some(s) = &self._services {
@@ -429,10 +430,18 @@ impl ShellApp {
                     for o in &outputs {
                         self.output_added(ctx, o);
                     }
+                    if let Some(p) = self.popup.as_mut()
+                        && let Some(b) = self.bars.iter().find(|b| b.output.name == p.output)
+                    {
+                        p.bar = b.surface;
+                    }
                 }
                 ctx.redraw_all();
             }
-            Err(e) => log::error!("{e}; keeping previous config"),
+            Err(e) => {
+                log::error!("{e}; keeping previous config");
+                self.notify_internal(ctx, "Config error, keeping the previous one", &e.to_string(), false);
+            }
         }
     }
 
@@ -1347,10 +1356,84 @@ impl ShellApp {
         self.refresh_popup(ctx);
     }
 
+    /// Writes a settings value and applies it at once (the file watcher would, a bit later).
+    fn pref_write(&mut self, ctx: &mut Ctx<Self>, key: &'static str, val: config::edit::Val) -> bool {
+        let keys: Vec<&str> = key.split('.').collect();
+        let res = config::edit::set(&config::config_path(), &keys, val);
+        let ok = res.is_ok();
+        if let Some(o) = self.popup.as_mut() {
+            o.st.error = res.err().map(|e| e.to_string());
+        }
+        if ok {
+            self.reload(ctx);
+        }
+        self.refresh_popup(ctx);
+        ok
+    }
+
+    /// Saves the settings field being edited; false (and still editing) if invalid.
+    fn pref_commit(&mut self, ctx: &mut Ctx<Self>) -> bool {
+        let Some(o) = self.popup.as_mut() else { return true };
+        let Some(key) = o.st.editing.take() else { return true };
+        let Some(fd) = popup::prefs::field(key) else { return true };
+        let input = std::mem::take(&mut o.st.input);
+        match popup::prefs::parse_input(fd.kind, &input) {
+            Ok(v) if config::edit::get(&self.cfg, key).as_ref() == Some(&v) => {
+                self.refresh_popup(ctx);
+                true
+            }
+            Ok(v) => {
+                let ok = self.pref_write(ctx, key, v);
+                if !ok && let Some(o) = self.popup.as_mut() {
+                    o.st.editing = Some(key);
+                    o.st.input = input;
+                    self.refresh_popup(ctx);
+                }
+                ok
+            }
+            Err(e) => {
+                o.st.editing = Some(key);
+                o.st.input = input;
+                o.st.error = Some(e);
+                self.refresh_popup(ctx);
+                false
+            }
+        }
+    }
+
     fn popup_key(&mut self, ctx: &mut Ctx<Self>, ev: KeyEvent) {
         let Some(o) = self.popup.as_mut() else { return };
         if !ev.pressed || o.closing.is_some() {
             return;
+        }
+        if o.st.editing.is_some() {
+            match ev.keysym {
+                Keysym::Escape => {
+                    o.st.editing = None;
+                    o.st.input.clear();
+                    o.st.error = None;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.pref_commit(ctx);
+                    return;
+                }
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    if !self.pref_commit(ctx) {
+                        return;
+                    }
+                    let Some(o) = self.popup.as_mut() else { return };
+                    o.st.editing = None;
+                    return self.popup_key(ctx, ev);
+                }
+                Keysym::BackSpace => {
+                    o.st.input.pop();
+                }
+                _ => match ev.utf8.filter(|t| !t.chars().any(char::is_control)) {
+                    Some(t) => o.st.input.push_str(&t),
+                    None => return,
+                },
+            }
+            return self.refresh_popup(ctx);
         }
         let picker = popup::is_picker(&o.kind);
         let editing = picker || matches!(o.kind, Kind::LabelEdit { .. } | Kind::Secret(_));
@@ -1423,6 +1506,23 @@ impl ShellApp {
     }
 
     fn popup_action(&mut self, ctx: &mut Ctx<Self>, action: PAction, frac: Option<f32>) {
+        // Clicking away from a settings field saves it; a stepper on that field replaces it.
+        if let Some(key) = self.popup.as_ref().and_then(|o| o.st.editing) {
+            match &action {
+                PAction::PrefEdit(k) if *k == key => return,
+                PAction::PrefSet(k, _) if *k == key => {
+                    if let Some(o) = self.popup.as_mut() {
+                        o.st.editing = None;
+                        o.st.input.clear();
+                    }
+                }
+                _ => {
+                    if !self.pref_commit(ctx) {
+                        return;
+                    }
+                }
+            }
+        }
         let svc = self._services.as_ref();
         let res = match &action {
             PAction::None => Ok(()),
@@ -1722,6 +1822,29 @@ impl ShellApp {
             }
             PAction::Dnd => {
                 self.set_dnd(ctx, !self.cfg.notifications.dnd);
+                Ok(())
+            }
+            PAction::PrefTab(i) => {
+                if let Some(o) = self.popup.as_mut() {
+                    o.st.tab = *i;
+                    o.st.error = None;
+                    o.scroll = 0.0;
+                }
+                self.refresh_popup(ctx);
+                Ok(())
+            }
+            PAction::PrefSet(key, v) => {
+                self.pref_write(ctx, key, v.clone());
+                Ok(())
+            }
+            PAction::PrefEdit(key) => {
+                let cur = config::edit::get(&self.cfg, key);
+                if let (Some(o), Some(fd)) = (self.popup.as_mut(), popup::prefs::field(key)) {
+                    o.st.editing = Some(key);
+                    o.st.input = popup::prefs::show(fd.kind, cur.as_ref());
+                    o.st.error = None;
+                }
+                self.refresh_popup(ctx);
                 Ok(())
             }
             PAction::ReloadConfig => {

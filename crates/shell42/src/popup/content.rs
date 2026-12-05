@@ -40,6 +40,7 @@ pub fn build(kind: &Kind, m: &Model, st: &mut State, u: &mut Ui) {
         Kind::Clipboard => super::picker::clipboard(m, st, u),
         Kind::Pass => super::picker::pass(m, st, u),
         Kind::Notifications => crate::notifications::center(m, u),
+        Kind::Prefs => super::prefs::build(m, st, u),
     }
 }
 
@@ -1273,8 +1274,11 @@ pub const ITEM_LABELS: &[(&str, &str)] = &[
     ("claude", "Claude usage"),
     ("volume", "Volume"),
     ("network", "Network"),
+    ("bluetooth", "Bluetooth"),
     ("battery", "Battery"),
     ("smetrics", "Server metrics"),
+    ("notifications", "Notifications"),
+    ("idle", "Keep awake"),
     ("clock", "Clock"),
     ("workspace_menu", "Workspace menu"),
     ("displays", "Displays"),
@@ -1294,6 +1298,7 @@ fn settings(m: &Model, u: &mut Ui) {
         u.small("Configuration", t.fg_muted);
         u.row(Some(("\u{f0ad}", t.cyan)), "Hyprland config", None, PAction::Exec(m.cfg.commands.hypr_config.clone()), false);
     }
+    u.row(Some(("\u{f0493}", t.cyan)), "All settings…", None, PAction::Open(Kind::Prefs), false);
     u.row(Some(("\u{f0450}", t.cyan)), "Reload shell config", None, PAction::ReloadConfig, false);
 }
 

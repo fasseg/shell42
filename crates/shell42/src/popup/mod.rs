@@ -4,6 +4,7 @@
 
 pub mod content;
 pub mod picker;
+pub mod prefs;
 pub mod ui;
 
 use crate::bar::Model;
@@ -43,6 +44,8 @@ pub enum Kind {
     Clipboard,
     Pass,
     Notifications,
+    /// Settings dialog.
+    Prefs,
 }
 
 impl Kind {
@@ -63,6 +66,7 @@ impl Kind {
             "displays" => Self::Displays,
             "power" => Self::Power,
             "settings" => Self::Settings,
+            "prefs" => Self::Prefs,
             "bluetooth" => Self::Bluetooth,
             "idle" => Self::Idle,
             "launcher" => Self::Launcher,
@@ -155,6 +159,11 @@ pub enum PAction {
     NotifDismiss(u32),
     NotifClearAll,
     Dnd,
+    PrefTab(usize),
+    /// Write a config value (dotted path).
+    PrefSet(&'static str, config::edit::Val),
+    /// Start editing a text/number field.
+    PrefEdit(&'static str),
 }
 
 /// Per-popup mutable state that survives rebuilds.
@@ -169,11 +178,15 @@ pub struct State {
     pub expanded: std::collections::HashSet<String>,
     /// Typed password (secret dialog); wiped on drop.
     pub secret: services::nm_agent::Secret,
+    /// Settings: tab, field being edited (buffer in `input`), last write error.
+    pub tab: usize,
+    pub editing: Option<&'static str>,
+    pub error: Option<String>,
 }
 
 /// Dialogs are centred cards over a dimmed output instead of sliding out of the bar.
 pub fn is_dialog(kind: &Kind) -> bool {
-    matches!(kind, Kind::LabelEdit { .. } | Kind::Confirm(_) | Kind::Secret(_)) || is_picker(kind)
+    matches!(kind, Kind::LabelEdit { .. } | Kind::Confirm(_) | Kind::Secret(_) | Kind::Prefs) || is_picker(kind)
 }
 
 /// Search dialogs: typing filters, Enter picks the selection (or the first result).
@@ -278,6 +291,7 @@ pub const WIDTH_DEFAULT: f32 = 300.0;
 
 pub fn width(kind: &Kind, st: &State, cfg: &config::Config) -> f32 {
     match kind {
+        Kind::Prefs => prefs::W,
         Kind::Launcher => cfg.launcher.width.clamp(300, 2000) as f32,
         Kind::Clipboard | Kind::Pass => 600.0,
         Kind::AppMenu if st.category.is_some() => 540.0,
@@ -418,7 +432,8 @@ pub fn paint(o: &Open, cfg: &config::Config, text: &mut TextEngine, c: &mut ::ui
     };
     let slide = if is_dialog(&o.kind) { 0.0 } else { o.slide(anim) * dir };
     c.set_offset(0.0, slide);
-    let bg = t.bg.with_alpha(t.popup_alpha);
+    // The settings dialog is a working window: opaque.
+    let bg = t.bg.with_alpha(if o.kind == Kind::Prefs { 1.0 } else { t.popup_alpha });
     // The app menu draws its own two panels.
     if o.kind == Kind::AppMenu {
         let lh = o.h;

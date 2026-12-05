@@ -5,6 +5,7 @@
 
 mod color;
 pub mod edit;
+pub mod migrate;
 mod watch;
 
 pub use color::Color;
