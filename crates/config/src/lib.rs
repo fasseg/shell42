@@ -454,6 +454,15 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
+    /// Every setting with its default value, as TOML (`shell42 default-config`).
+    pub fn default_toml() -> String {
+        let body = toml::to_string_pretty(&Self::default()).expect("defaults serialize");
+        format!(
+            "# shell42 defaults (`shell42 default-config`). Copy what you want to change into\n\
+             # ~/.config/shell42/config.toml; missing keys keep these values.\n\n{body}"
+        )
+    }
+
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
         toml::from_str(text).map_err(|e| Error::Parse { path: path.into(), source: Box::new(e) })
     }
@@ -471,6 +480,13 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_matches_defaults() {
+        let ex = include_str!("../../../dist/config.example.toml");
+        assert_eq!(Config::parse(ex, Path::new("example")).unwrap(), Config::default());
+        assert_eq!(ex, Config::default_toml(), "regenerate: shell42 default-config > dist/config.example.toml");
+    }
 
     #[test]
     fn empty_is_default() {

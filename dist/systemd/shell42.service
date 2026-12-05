@@ -1,0 +1,20 @@
+# shell42 as a systemd user service.
+#   systemctl --user enable shell42.service
+# Needs WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE in the user manager, so start it
+# from hyprland.lua after `dbus-update-activation-environment --systemd …` (see dist/hypr).
+[Unit]
+Description=shell42 desktop shell
+PartOf=graphical-session.target
+After=graphical-session.target
+# Skipped (not failed) when the session env isn't imported yet; hyprland.lua starts it then.
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/shell42 daemon
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target

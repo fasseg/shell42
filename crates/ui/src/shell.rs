@@ -376,8 +376,8 @@ pub struct Shell<A: App> {
     known_outputs: Vec<OutputRef>,
 }
 
-/// Runs the shell until `Ctx::exit`.
-pub fn run<A: App>(app: A) -> Result<(), Box<dyn std::error::Error>> {
+/// Runs the shell until `Ctx::exit`; hands the app back for shutdown work.
+pub fn run<A: App>(app: A) -> Result<A, Box<dyn std::error::Error>> {
     let conn = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init::<Shell<A>>(&conn)?;
     let qh = queue.handle();
@@ -421,7 +421,7 @@ pub fn run<A: App>(app: A) -> Result<(), Box<dyn std::error::Error>> {
     };
     shell.app.init(&mut shell.ctx);
     event_loop.run(None, &mut shell, |shell| shell.flush())?;
-    Ok(())
+    Ok(shell.app)
 }
 
 fn bind_opt<I, A>(globals: &GlobalList, qh: &QueueHandle<Shell<A>>) -> Option<I>

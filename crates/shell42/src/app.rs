@@ -872,6 +872,15 @@ impl ShellApp {
         }
     }
 
+    /// After the loop ends: flush state that is saved lazily.
+    pub fn shutdown(&mut self) {
+        if self.history_save_pending {
+            let keep: Vec<_> = self.history.iter().filter(|n| !n.transient).cloned().collect();
+            crate::notifications::save_history(&keep);
+        }
+        log::info!("bye");
+    }
+
     fn history_changed(&mut self, ctx: &mut Ctx<Self>) {
         self.redraw_bars(ctx);
         if self.popup.as_ref().is_some_and(|o| o.kind == Kind::Notifications) {

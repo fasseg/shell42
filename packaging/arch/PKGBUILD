@@ -1,0 +1,63 @@
+# Local build: cd packaging/arch && makepkg -si
+# Builds the working tree two levels up (uncommitted changes included); pkgver from git.
+
+pkgname=shell42
+pkgver=0.1.0.r18.9a9dff2
+pkgrel=1
+pkgdesc='Native Hyprland desktop shell: bar, popups, notifications, launcher, switcher, overview'
+arch=(x86_64)
+license=(MIT)
+depends=(
+    libpipewire libxkbcommon libgcc glibc hicolor-icon-theme
+    # runtime, not linked: the compositor, session bus and the default fonts
+    hyprland dbus inter-font ttf-nerd-fonts-symbols
+)
+makedepends=(cargo git)
+optdepends=(
+    'networkmanager: network popup, Wi-Fi, VPN and password prompts'
+    'bluez: Bluetooth popup'
+    'upower: battery popup'
+    'power-profiles-daemon: power profiles in the keep-awake popup'
+    'cliphist: clipboard history picker'
+    'wl-clipboard: clipboard and password copy'
+    'pass: password picker'
+    'wtype: password picker typing'
+    'hyprpaper: wallpaper in the overview and switcher (overview.wallpaper = "auto")'
+    'nwg-displays: "Arrange displays" in the displays popup'
+)
+# makepkg LTO turns C deps (ring) into GCC bitcode the Rust link step cannot read; Cargo does its own thin LTO.
+options=(!lto)
+
+_repo="$(cd -- "$startdir/../.." && pwd)"
+
+pkgver() {
+    local v
+    v=$(sed -n 's/^version = "\(.*\)"/\1/p' "$_repo/Cargo.toml" | head -1)
+    printf '%s.r%s.%s' "$v" "$(git -C "$_repo" rev-list --count HEAD)" "$(git -C "$_repo" rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd "$_repo"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$_repo"
+    CARGO_TARGET_DIR="$srcdir/target" cargo build --release --frozen
+}
+
+check() {
+    cd "$_repo"
+    CARGO_TARGET_DIR="$srcdir/target" cargo test --release --frozen --workspace
+}
+
+package() {
+    install -Dm755 "$srcdir/target/release/shell42" "$pkgdir/usr/bin/shell42"
+    install -Dm644 "$_repo/dist/systemd/shell42.service" "$pkgdir/usr/lib/systemd/user/shell42.service"
+    # Logi Bolt receiver HID++ access (see the rule's header).
+    install -Dm644 "$_repo/dist/udev/70-shell42-logitech.rules" "$pkgdir/usr/lib/udev/rules.d/70-shell42-logitech.rules"
+    install -Dm644 "$_repo/assets/shell42.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/shell42.svg"
+    install -Dm644 "$_repo/dist/hypr/shell42.lua" "$pkgdir/usr/share/shell42/hypr/shell42.lua"
+    install -Dm644 "$_repo/dist/config.example.toml" "$pkgdir/usr/share/shell42/config.example.toml"
+    install -Dm644 "$_repo/README.md" "$pkgdir/usr/share/doc/shell42/README.md"
+}

@@ -1,6 +1,15 @@
 -- shell42 binds for hyprland.lua (Hyprland 0.57 Lua config). Copy what you need.
 local mainMod = "SUPER"
 
+-- Start: inside the existing exec-once block, after the
+-- `dbus-update-activation-environment --systemd WAYLAND_DISPLAY … HYPRLAND_INSTANCE_SIGNATURE` line.
+-- Either through the user unit (restarts on crash; `systemctl --user enable shell42` first) …
+--   hl.exec_cmd("systemctl --user start shell42.service")
+-- … or directly:
+--   hl.exec_cmd("shell42")
+-- shell42 replaces the qs -p panel/volume/workspace-switcher/passmenu/overview lines, and
+-- mako (it queues for the notification name until mako exits). tasks.qml has no successor.
+
 -- Pickers (global shortcuts registered by the shell42 daemon)
 hl.bind("ALT + Space",       hl.dsp.global("shell42:launcher"))
 hl.bind(mainMod .. " + Q",   hl.dsp.global("shell42:clipboard"))

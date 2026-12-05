@@ -1,0 +1,18 @@
+# shell42: give the logged-in seat user access to the HID++ channel of a Logi Bolt
+# receiver, so the battery popup can read the batteries of its devices. The kernel
+# does not drive Bolt (hid-logitech-dj has no c548 entry), so without this nothing on
+# the system sees those batteries.
+#
+# Only interface 02 (HID++). The receiver's keyboard/mouse interfaces stay root-only:
+# their hidraw nodes would expose keystrokes.
+# Must sort before 73-seat-late.rules, which applies the uaccess tag.
+#
+# Packaged at /usr/lib/udev/rules.d/. Manual install:
+#   sudo install -Dm644 70-shell42-logitech.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger -s hidraw
+
+ACTION=="remove", GOTO="shell42_logitech_end"
+SUBSYSTEM!="hidraw", GOTO="shell42_logitech_end"
+IMPORT{builtin}="usb_id"
+ENV{ID_VENDOR_ID}=="046d", ENV{ID_MODEL_ID}=="c548", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
+LABEL="shell42_logitech_end"

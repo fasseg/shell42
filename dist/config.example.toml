@@ -1,0 +1,144 @@
+# shell42 defaults (`shell42 default-config`). Copy what you want to change into
+# ~/.config/shell42/config.toml; missing keys keep these values.
+
+[general]
+font = "Inter"
+icon_font = "Symbols Nerd Font"
+icon_theme = "auto"
+font_size = 16.0
+terminal = "ghostty"
+file_manager = "thunar"
+
+[theme]
+bg = "#2c3947"
+bg_dark = "#13141e"
+bg_highlight = "#24283b"
+fg = "#c8cee0"
+fg_muted = "#808080"
+muted = "#444b6a"
+cyan = "#0db9d7"
+blue = "#7aa2f7"
+yellow = "#e0af68"
+red = "#f7768e"
+green = "#9ece6a"
+accent = "#547a95"
+radius = 10.0
+anim_ms = 250
+popup_alpha = 0.95
+
+[bar]
+position = "bottom"
+height = 52
+item_height = 36
+spacing = 10
+outputs = ["*"]
+items = [
+    "app_menu",
+    "workspace",
+    "windows",
+    "tray",
+    "cpu",
+    "temperature",
+    "claude",
+    "volume",
+    "network",
+    "bluetooth",
+    "battery",
+    "smetrics",
+    "notifications",
+    "idle",
+    "clock",
+    "workspace_menu",
+    "displays",
+    "power",
+]
+
+[bar.window_button]
+max_width = 204
+min_width = 48
+
+[clock]
+format = "%H:%M"
+tooltip_format = "%A, %-d %B %Y  %H:%M:%S"
+week_start = "monday"
+week_numbers = true
+
+[cpu]
+history = 60
+fast_ms = 1000
+slow_ms = 5000
+graph_width = 124
+
+[temperature]
+sensor = "auto"
+warn = 80.0
+crit = 90.0
+
+[battery]
+warn = 20.0
+crit = 10.0
+notify = true
+
+[claude]
+enabled = true
+interval_s = 120
+auto_refresh_token = true
+warn = 75.0
+crit = 90.0
+
+[volume]
+scroll_step = 5
+max = 100
+
+[power]
+lock = "hyprlock"
+idle_inhibit_default = false
+
+[commands]
+display_arrange = "nwg-displays"
+hypr_config = "hyprconf"
+
+[osd]
+timeout_ms = 1000
+offset = 0.2
+kinds = [
+    "volume",
+    "mic",
+    "brightness",
+    "capslock",
+]
+
+[launcher]
+width = 600
+max_results = 10
+show_actions = true
+favorites = []
+
+[clipboard]
+max_items = 200
+
+[pass]
+store = ""
+type_delay_ms = 150
+
+[notifications]
+position = "top-right"
+width = 380
+max_visible = 5
+default_timeout_ms = 5000
+history = 100
+dnd = false
+
+[switcher]
+mru = true
+card_min = 324
+card_max = 648
+angle = 35.0
+side_scale = 0.85
+anim_ms = 350
+timeout_s = 5
+
+[overview]
+columns = 4
+gap = 24
+wallpaper = "auto"
