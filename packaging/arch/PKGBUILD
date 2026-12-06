@@ -6,7 +6,7 @@ pkgver=0.1.0.r18.9a9dff2
 pkgrel=1
 pkgdesc='Native Hyprland desktop shell: bar, popups, notifications, launcher, switcher, overview'
 arch=(x86_64)
-license=(MIT)
+license=('GPL-3.0-or-later')
 depends=(
     libpipewire libxkbcommon libgcc glibc hicolor-icon-theme
     # runtime, not linked: the compositor, session bus and the default fonts

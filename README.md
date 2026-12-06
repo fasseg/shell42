@@ -146,3 +146,7 @@ These QML features are gone:
 | `crates/config` | config schema, defaults, hot reload, `toml_edit` write-back, migration |
 | `dist/` | bind snippet, systemd unit, udev rule, example config |
 | `docs/` | M0 spike results (`spikes.md`), memory and CPU per milestone (`perf.md`) |
+
+## License
+
+GPL-3.0-or-later, see `LICENSE`.
