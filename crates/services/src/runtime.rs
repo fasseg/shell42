@@ -24,6 +24,8 @@ pub enum Update {
     SecretDone(u64),
     Profiles(profiles::Profiles),
     Tlp(tlp::Tlp),
+    /// A TLP command failed (reason for the user).
+    TlpFailed(String),
     Clipboard(Vec<clipboard::Entry>),
     /// A new or replacing notification.
     Notify(notify::Notif),
@@ -171,8 +173,11 @@ impl Services {
     /// Runs a TLP command (authorised by polkit), then re-reads its state.
     pub fn tlp(&self, cmd: tlp::TlpCmd) {
         let wake = self.tlp.clone();
+        let sink = self.sink.clone();
         self.rt.spawn(async move {
-            tlp::exec(cmd).await;
+            if let Err(e) = tlp::exec(cmd).await {
+                sink(Update::TlpFailed(e));
+            }
             wake.notify_one();
         });
     }

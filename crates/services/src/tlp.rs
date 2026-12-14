@@ -108,12 +108,33 @@ impl TlpCmd {
     }
 }
 
-/// Runs `pkexec tlp <cmd>` (argv only, fixed subcommands).
-pub(crate) async fn exec(cmd: TlpCmd) {
-    match tokio::process::Command::new("pkexec").args([TLP, cmd.arg()]).kill_on_drop(true).output().await {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => log::warn!("tlp {}: {} {}", cmd.arg(), o.status, String::from_utf8_lossy(&o.stderr).trim()),
-        Err(e) => log::warn!("tlp {}: {e}", cmd.arg()),
+/// Runs `pkexec tlp <cmd>` (argv only, fixed subcommands). `Err` carries a user-facing reason;
+/// a dismissed auth dialog is not an error.
+pub(crate) async fn exec(cmd: TlpCmd) -> Result<(), String> {
+    let o = tokio::process::Command::new("pkexec")
+        .args([TLP, cmd.arg()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("pkexec: {e}"))?;
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let stderr = stderr.trim();
+    if !o.status.success() {
+        log::warn!("tlp {}: {} {stderr}", cmd.arg(), o.status);
+    }
+    failure(o.status.code(), stderr).map_or(Ok(()), Err)
+}
+
+/// Maps pkexec's exit code (126 = dismissed, 127 = not authorised / no agent) to a message.
+fn failure(code: Option<i32>, stderr: &str) -> Option<String> {
+    match code {
+        Some(0 | 126) => None,
+        Some(127) if stderr.contains("authentication agent") => {
+            Some("No polkit authentication agent is running (e.g. hyprpolkitagent).".into())
+        }
+        Some(127) => Some("Not authorised by polkit.".into()),
+        _ if stderr.is_empty() => Some(format!("tlp exited with {code:?}.")),
+        _ => Some(stderr.lines().last().unwrap_or(stderr).to_owned()),
     }
 }
 
@@ -146,5 +167,15 @@ mod tests {
         assert_eq!((t.profile, t.on_ac, t.manual), (Some(Profile::PowerSaver), Some(false), Some(Profile::PowerSaver)));
         let t = parse(Some("255 128"), Some("x"));
         assert_eq!((t.available, t.profile, t.on_ac, t.manual), (true, None, None, None));
+    }
+
+    #[test]
+    fn maps_pkexec_failures() {
+        assert_eq!(failure(Some(0), ""), None);
+        assert_eq!(failure(Some(126), "dismissed"), None);
+        assert!(failure(Some(127), "Error executing command as another user: No authentication agent found.").unwrap().contains("agent"));
+        assert_eq!(failure(Some(127), "Not authorized").as_deref(), Some("Not authorised by polkit."));
+        assert_eq!(failure(Some(1), "a\nError: bad").as_deref(), Some("Error: bad"));
+        assert!(failure(None, "").is_some());
     }
 }

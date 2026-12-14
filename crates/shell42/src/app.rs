@@ -273,6 +273,10 @@ impl ShellApp {
                     services::Update::Bluetooth(b) => self.bt = b,
                     services::Update::Profiles(p) => self.profiles = p,
                     services::Update::Tlp(t) => self.tlp = t,
+                    services::Update::TlpFailed(e) => {
+                        self.notify_internal(ctx, crate::notifications::APP_SHELL, "TLP change failed", &e, false);
+                        return;
+                    }
                     services::Update::Secret(r) => {
                         self.secrets.push_back(r);
                         self.next_secret(ctx);
