@@ -11,7 +11,7 @@ use tokio::net::UnixStream;
 
 pub const TOPICS: &[&str] = &[
     "cpu", "mem", "net", "disk", "temps", "services", "ports", "smart", "updates", "alerts", "timers", "users",
-    "containers", "procs", "raid",
+    "containers", "procs", "raid", "intel",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -27,6 +27,8 @@ pub struct Server {
     pub alerts: Vec<Value>,
     pub alert_count: usize,
     pub max_severity: Option<String>,
+    /// The server publishes attack intel (`intel` topic; payload not kept, smetrics-gui shows it).
+    pub intel: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -136,11 +138,16 @@ impl Smetrics {
                     srv.hostname = Some(h.into());
                 }
                 srv.topics = msg["topics"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+                srv.intel = srv.topics.remove("intel").is_some_and(|v| !v.is_null());
                 set_alerts(srv, &msg["alerts"]);
             }
             Some("update") => {
                 let (Some(name), Some(topic)) = (msg["server"].as_str(), msg["topic"].as_str()) else { return false };
                 let srv = self.server(name);
+                if topic == "intel" {
+                    srv.intel = !msg["data"].is_null();
+                    return srv.intel != before.servers.iter().find(|s| s.name == name).is_some_and(|s| s.intel);
+                }
                 srv.topics.insert(topic.into(), msg["data"].clone());
                 if topic == "alerts" {
                     set_alerts(srv, &msg["data"]);
@@ -260,6 +267,17 @@ mod tests {
         s.apply(&json!({"type": "status", "server": "a", "status": "inactive"}));
         assert_eq!(s.health(), Health::Hidden);
         assert!(!s.apply(&json!({"type": "event"})));
+    }
+
+    #[test]
+    fn intel_is_a_flag() {
+        let mut s = Smetrics { connected: true, ..Default::default() };
+        s.apply(&json!({"type": "state", "server": "a", "status": "connected", "topics": {"cpu": {}, "intel": {"totals": {}}}}));
+        assert!(s.servers[0].intel);
+        assert!(!s.servers[0].topics.contains_key("intel"));
+        assert!(!s.apply(&json!({"type": "update", "server": "a", "topic": "intel", "data": {"x": 1}})));
+        assert!(s.apply(&json!({"type": "update", "server": "a", "topic": "intel", "data": null})));
+        assert!(!s.servers[0].intel);
     }
 
     #[test]

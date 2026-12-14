@@ -2,7 +2,7 @@
 # Builds the working tree two levels up (uncommitted changes included); pkgver from git.
 
 pkgname=shell42
-pkgver=0.1.0.r20.54e32af
+pkgver=0.1.0.r23.d94b3f5
 pkgrel=1
 pkgdesc='Native Hyprland desktop shell: bar, popups, notifications, launcher, switcher, overview'
 arch=(x86_64)

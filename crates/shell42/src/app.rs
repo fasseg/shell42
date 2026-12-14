@@ -751,7 +751,8 @@ impl ShellApp {
             .unwrap_or(1080.0);
         self.popup_gen += 1;
         match kind {
-            Kind::AppMenu => self.apps = services::apps::scan(),
+            // Smetrics: offers smetrics-gui only if its desktop entry exists.
+            Kind::AppMenu | Kind::Smetrics => self.apps = services::apps::scan(),
             Kind::Claude => {
                 if let Some(s) = &self._services {
                     s.claude_refresh(false);

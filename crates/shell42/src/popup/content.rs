@@ -960,10 +960,14 @@ fn meter(u: &mut Ui, label: &str, detail: &str, pct: f64) {
     u.progress((pct / 100.0) as f32, usage_color(t, pct), 4.0);
 }
 
+/// Desktop entry of the attack-intel dashboard.
+const SMETRICS_GUI: &str = "smetrics-gui.desktop";
+
 fn smetrics(m: &Model, st: &State, u: &mut Ui) {
     use serde_json::Value;
     let t = u.t;
     let sm = m.smetrics;
+    let gui = m.apps.iter().any(|a| a.id == SMETRICS_GUI);
     let fb = |b: f64| services::sys::format_bytes(b);
     header(u, "Servers");
     let mut servers: Vec<_> = sm.servers.iter().filter(|s| s.status != "inactive").collect();
@@ -1048,6 +1052,9 @@ fn smetrics(m: &Model, st: &State, u: &mut Ui) {
         };
         if !line.is_empty() {
             u.small(&line, if up { t.fg_muted } else { t.yellow });
+        }
+        if gui && up && srv.intel {
+            u.row(Some(("\u{f0483}", t.cyan)), "Open attack intel", None, PAction::Launch(SMETRICS_GUI.into()), false);
         }
         let mut alerts = srv.alerts.clone();
         alerts.sort_by_key(|a| std::cmp::Reverse(services::smetrics::severity_rank(a["severity"].as_str())));
