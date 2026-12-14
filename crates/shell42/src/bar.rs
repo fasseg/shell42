@@ -1,7 +1,7 @@
 //! The per-output bar: items laid out left/right of the window-button area, each a "pill".
 
 use crate::app::HyprView;
-use crate::popup::{Join, Kind};
+use crate::popup::{Join, Kind, TabSrc};
 use config::{Color, Config, Position};
 use services::labels::Labels;
 use services::network::NetState;
@@ -64,12 +64,31 @@ pub struct Hit {
     pub audio: Option<AudioTarget>,
     /// Hover tooltip.
     pub tooltip: Option<Tip>,
+    /// Bar item key, so a popup opened here can wear the item as its tab.
+    pub item: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tip {
     Volume,
     Clock,
+    Label(&'static str),
+    /// Window address.
+    Window(String),
+    /// Tray item address.
+    Tray(String),
+    Workspace(i64),
+    Cpu,
+    Temperature,
+    Network,
+    Notifications,
+    Bluetooth,
+    Idle,
+    Profile,
+    Tlp,
+    Battery,
+    Claude,
+    Smetrics,
 }
 
 impl BarState {
@@ -81,7 +100,7 @@ impl BarState {
         self.hits.iter().position(|h| h.rect.contains(p))
     }
 
-    fn logo(&mut self, px: u32) -> Option<Rc<Pixmap>> {
+    pub fn logo(&mut self, px: u32) -> Option<Rc<Pixmap>> {
         if self.logo.as_ref().is_none_or(|(s, _)| *s != px) {
             self.logo = ui::icon::svg(LOGO_SVG, px).map(|p| (px, Rc::new(p)));
         }
@@ -103,6 +122,7 @@ pub struct Model<'a> {
     pub logi: &'a services::logi::LogiState,
     pub bt: &'a services::bluetooth::BtState,
     pub profiles: &'a services::profiles::Profiles,
+    pub tlp: &'a services::tlp::Tlp,
     /// Idle inhibitor active.
     pub idle: bool,
     /// Launcher recents (desktop ids, newest first).
@@ -129,8 +149,8 @@ pub fn layer_spec(cfg: &Config) -> LayerSpec {
         namespace: "shell42-bar".into(),
         layer: Layer::Top,
         anchor: edge | Anchor::LEFT | Anchor::RIGHT,
-        size: (0, cfg.bar.height),
-        exclusive_zone: cfg.bar.height as i32,
+        size: (0, cfg.bar.height()),
+        exclusive_zone: cfg.bar.height() as i32,
         margin: (0, 0, 0, 0),
         keyboard: KeyboardMode::None,
         solid: false,
@@ -138,15 +158,28 @@ pub fn layer_spec(cfg: &Config) -> LayerSpec {
 }
 
 const PAD_X: f32 = 12.0;
-const EDGE: f32 = 8.0;
 const BUTTON_GAP: f32 = 6.0;
 const HOVER: Color = Color::rgba(255, 255, 255, 26);
-const GRAPH_USAGE: Color = Color::rgba(0xE8, 0xED, 0xF2, 230);
-const GRAPH_FREQ: Color = Color::rgba(0xC2, 0xA5, 0x6D, 200);
+/// Lightens the active window button.
+const ACTIVE: Color = Color::rgba(255, 255, 255, 46);
+
+/// Popup background: the theme bg lightened like an active window button, so popups stand
+/// apart from the bar items; `alpha` is the popup opacity.
+pub fn popup_bg(t: &config::Theme, alpha: f32) -> Color {
+    let a = ACTIVE.a as f32 / 255.0;
+    let mix = |b: u8, o: u8| (b as f32 * (1.0 - a) + o as f32 * a).round() as u8;
+    Color::rgba(mix(t.bg.r, ACTIVE.r), mix(t.bg.g, ACTIVE.g), mix(t.bg.b, ACTIVE.b), 255).with_alpha(alpha)
+}
+
+/// CPU graph colours: (frequency bars, usage area).
+pub fn cpu_graph_colors(t: &config::Theme) -> (Color, Color) {
+    (t.blue.with_alpha(0.45), t.cyan.with_alpha(0.7))
+}
 
 enum Seg {
     Text(Rc<TextLayout>, Color),
-    Graph { w: f32, series: Vec<(Vec<f32>, Color)> },
+    /// `bars` drawn first, `areas` on top.
+    Graph { w: f32, bars: Option<(Vec<f32>, Color)>, areas: Vec<(Vec<f32>, Color)> },
     Image(Rc<Pixmap>, f32),
     /// Zero-width overlay at the lower right of the previous segment.
     Badge(Rc<TextLayout>, Color),
@@ -175,12 +208,16 @@ struct Pill {
     /// Scroll targets, parallel to `seg_actions`.
     seg_audio: Vec<Option<AudioTarget>>,
     tooltip: Option<Tip>,
+    /// Per-segment tooltips, parallel to `seg_actions`; `None` falls back to `tooltip`.
+    seg_tips: Vec<Option<Tip>>,
     gap: f32,
+    /// Item key (`bar.items`).
+    key: String,
 }
 
 impl Pill {
     fn new(action: Action) -> Self {
-        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), seg_audio: Vec::new(), tooltip: None, gap: 0.0 }
+        Self { segs: Vec::new(), min_content: 0.0, pad: PAD_X, action, right: None, seg_actions: Vec::new(), seg_audio: Vec::new(), tooltip: None, seg_tips: Vec::new(), gap: 0.0, key: String::new() }
     }
 
     fn content(&self) -> f32 {
@@ -200,6 +237,8 @@ struct Painter<'a, 'c> {
     icon_font: Font,
     ih: f32,
     y: f32,
+    /// Items stand on the stripe (square feet with fillets) instead of floating.
+    tabs: bool,
 }
 
 impl Painter<'_, '_> {
@@ -232,9 +271,12 @@ impl Painter<'_, '_> {
                 Seg::Text(l, col) => {
                     self.c.text(self.text, l, cx, r.y + (self.ih - l.height) / 2.0, *col);
                 }
-                Seg::Graph { w, series } => {
+                Seg::Graph { w, bars, areas } => {
                     let g = Rect::new(cx, r.y + 6.0, *w, self.ih - 12.0);
-                    for (vals, col) in series {
+                    if let Some((vals, col)) = bars {
+                        self.c.fill_bars(g, vals, *col);
+                    }
+                    for (vals, col) in areas {
                         self.c.fill_graph(g, vals, *col);
                     }
                 }
@@ -279,7 +321,10 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
     let t = &cfg.theme;
     let (w, h) = c.size();
     let ih = cfg.bar.item_height as f32;
-    let y = ((h - ih) / 2.0).round();
+    let top = cfg.bar.position == Position::Top;
+    let (stripe, pad) = (cfg.bar.stripe as f32, cfg.bar.padding as f32);
+    let edge_gap = if stripe > 0.0 { stripe } else { pad };
+    let y = if top { edge_gap } else { h - edge_gap - ih };
     let scale = c.scale();
     let logo = bar.logo(((ih - 8.0) * scale).round() as u32);
     let mut p = Painter {
@@ -289,31 +334,47 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
         icon_font: Font::new(&cfg.general.icon_font, cfg.general.font_size + 2.0),
         ih,
         y,
+        tabs: stripe > 0.0,
     };
     let join = m.join.filter(|(s, _)| *s == bar.surface).map(|(_, j)| j);
-    let top = cfg.bar.position == Position::Top;
+    let lifted = join.and_then(|j| Some((j.anchor?, j.rise)));
     let monitor = m.view.monitors.iter().find(|mo| mo.name == bar.output.name);
     let active_ws = monitor.map(|mo| mo.active_workspace.id);
 
     let (left, has_windows, right) = split_items(&cfg.bar.items);
     let spacing = cfg.bar.spacing as f32;
+    // The open popup's background, passing behind the items and the stripe.
+    if let Some(j) = join {
+        let r = t.radius;
+        let k = if top { Corners(0.0, 0.0, r, r) } else { Corners(r, r, 0.0, 0.0) };
+        p.c.fill_rrect(j.fill, k, popup_bg(t, t.popup_alpha));
+    }
+    // Stripe along the screen edge; the items stand on it like tabs.
+    if stripe > 0.0 {
+        p.c.fill_rect(Rect::new(0.0, if top { 0.0 } else { h - stripe }, w, stripe), t.bg);
+    }
 
-    let build = |p: &mut Painter, key: &str| -> Option<Pill> { item(p, key, m, active_ws, logo.clone()) };
+    let build = |p: &mut Painter, key: &str| -> Option<Pill> {
+        item(p, key, m, active_ws, logo.clone()).map(|mut q| {
+            q.key = key.to_owned();
+            q
+        })
+    };
     let left_pills: Vec<Pill> = left.iter().filter_map(|k| build(&mut p, k)).collect();
     let right_pills: Vec<Pill> = right.iter().filter_map(|k| build(&mut p, k)).collect();
 
-    let mut x = EDGE;
+    let mut x = pad;
     for pill in &left_pills {
-        let r = place(bar, &mut p, pill, x, t, join.as_ref(), top);
+        let r = place(bar, &mut p, pill, x, t, lifted, top, spacing);
         x = r.right() + spacing;
     }
     let area_start = x;
 
     let right_w: f32 = right_pills.iter().map(|q| q.width(ih)).sum::<f32>() + spacing * right_pills.len().saturating_sub(1) as f32;
-    let mut rx = w - EDGE - right_w;
+    let mut rx = w - pad - right_w;
     let area_end = rx - spacing;
     for pill in &right_pills {
-        let r = place(bar, &mut p, pill, rx, t, join.as_ref(), top);
+        let r = place(bar, &mut p, pill, rx, t, lifted, top, spacing);
         rx = r.right() + spacing;
     }
 
@@ -322,50 +383,61 @@ pub fn paint(bar: &mut BarState, m: &Model, text: &mut TextEngine, c: &mut Canva
     }
 }
 
-/// Bridge between the anchor pill and the popup, plus concave fillets where it meets the
-/// popup edge; fades in with the slide.
-fn blend_anchor(c: &mut Canvas, j: &Join, t: &config::Theme, top: bool) {
-    if j.t <= 0.0 {
-        return;
-    }
-    let a = j.anchor;
-    let (_, h) = c.size();
-    let col = t.bg.with_alpha(t.popup_alpha * j.t);
+/// Corners of an item: with `tabs`, square on the stripe side and `away` on the other; else
+/// `away` towards the popup and the full radius on the edge side.
+fn tab_corners(away: f32, full: f32, top: bool, tabs: bool) -> Corners {
+    let e = if tabs { 0.0 } else { full };
+    if top { Corners(e, e, away, away) } else { Corners(away, away, e, e) }
+}
+
+/// Concave fillets on both sides of an item where it meets the stripe, so it flows into it.
+fn tab_feet(c: &mut Canvas, r: Rect, rad: f32, top: bool, col: Color) {
     if top {
-        let gap = h - a.bottom();
-        let r = t.radius.min(gap);
-        c.fill_rect(Rect::new(a.x, a.bottom() - 1.0, a.w, gap + 1.0), col);
-        c.fill_fillet(a.x - r, h - r, r, 0, col);
-        c.fill_fillet(a.right(), h - r, r, 1, col);
+        c.fill_fillet(r.x - rad, r.y, rad, 3, col);
+        c.fill_fillet(r.right(), r.y, rad, 2, col);
     } else {
-        let gap = a.y;
-        let r = t.radius.min(gap);
-        c.fill_rect(Rect::new(a.x, 0.0, a.w, gap + 1.0), col);
-        c.fill_fillet(a.x - r, 0.0, r, 3, col);
-        c.fill_fillet(a.right(), 0.0, r, 2, col);
+        c.fill_fillet(r.x - rad, r.bottom() - rad, rad, 0, col);
+        c.fill_fillet(r.right(), r.bottom() - rad, rad, 1, col);
     }
+}
+
+/// Vertical shift of an item lifted `rise` out of its slot (away from the screen edge).
+fn lift(rise: f32, top: bool) -> f32 {
+    if top { rise } else { -rise }
 }
 
 /// Paints a pill and records its hit regions. Hover is tracked per hit, so a pill with
 /// per-segment hits only highlights as a whole when it has a single hit.
-fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::Theme, join: Option<&Join>, top: bool) -> Rect {
+#[allow(clippy::too_many_arguments)]
+/// `lifted`: the open popup's tab slot and how far it has risen.
+fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::Theme, lifted: Option<(Rect, f32)>, top: bool, spacing: f32) -> Rect {
     let first = bar.hits.len();
     let hovered = match pill.seg_actions.is_empty() {
         true => bar.hovered == Some(first),
         false => bar.hovered.is_some_and(|h| h >= first && h < first + pill.seg_actions.len()),
     };
-    let joined = join.filter(|j| (j.anchor.x - x).abs() < 0.5 && (j.anchor.y - p.y).abs() < 0.5);
-    let (bg, corners) = match joined {
-        Some(j) => {
-            let (r, f) = (t.radius, t.radius * (1.0 - j.t));
-            blend_anchor(p.c, j, t, top);
-            (t.bg_dark, if top { Corners(r, r, f, f) } else { Corners(f, f, r, r) })
+    let joined = lifted.filter(|(a, _)| (a.x - x).abs() < 0.5 && (a.y - p.y).abs() < 0.5).map(|(_, rise)| rise);
+    let home = Rect::new(x, p.y, pill.width(p.ih), p.ih);
+    let (r, mut segs) = match joined {
+        // Lifted out towards the popup, which carries on drawing it past the bar's edge.
+        Some(rise) => {
+            let dy = lift(rise, top);
+            p.y += dy;
+            let (r, segs) = p.pill(pill, x, popup_bg(t, t.popup_alpha), tab_corners(t.radius, t.radius, top, true), false);
+            p.y -= dy;
+            let back = |r: Rect| Rect::new(r.x, r.y - dy, r.w, r.h);
+            (back(r), segs.into_iter().map(back).collect())
         }
-        None => (t.bg, Corners::all(t.radius)),
+        None => {
+            if p.tabs {
+                tab_feet(p.c, home, t.radius.min(spacing / 2.0), top, t.bg);
+            }
+            p.pill(pill, x, t.bg, tab_corners(t.radius, t.radius, top, p.tabs), hovered)
+        }
     };
-    let (r, mut segs) = p.pill(pill, x, bg, corners, hovered);
+    let item = Some(pill.key.clone()).filter(|k| !k.is_empty());
     if pill.seg_actions.is_empty() {
-        bar.hits.push(Hit { rect: r, pill: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None, tooltip: pill.tooltip });
+        bar.hits.push(Hit { rect: r, pill: r, action: pill.action.clone(), right: pill.right.clone(), middle: None, workspace: None, audio: None, tooltip: pill.tooltip.clone(), item });
     } else {
         // Outer segments own the pill's padding, so the whole pill is clickable.
         if let Some(f) = segs.first_mut() {
@@ -377,7 +449,8 @@ fn place(bar: &mut BarState, p: &mut Painter, pill: &Pill, x: f32, t: &config::T
         }
         for (i, (sr, (l, rt, mid))) in segs.into_iter().zip(&pill.seg_actions).enumerate() {
             let audio = pill.seg_audio.get(i).copied().flatten();
-            bar.hits.push(Hit { rect: sr, pill: r, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio, tooltip: pill.tooltip });
+            let tooltip = pill.seg_tips.get(i).cloned().flatten().or_else(|| pill.tooltip.clone());
+            bar.hits.push(Hit { rect: sr, pill: r, action: l.clone(), right: rt.clone(), middle: mid.clone(), workspace: None, audio, tooltip, item: item.clone() });
         }
     }
     r
@@ -428,6 +501,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
     match key {
         "app_menu" => {
             pill.action = Action::Popup(Kind::AppMenu);
+            pill.tooltip = Some(Tip::Label("Applications"));
             pill.pad = 4.0;
             pill.segs.push(Seg::Image(logo?, p.ih - 8.0));
         }
@@ -442,6 +516,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 let tray = |click| Action::Tray { address: it.address.clone(), click };
                 let left = if it.item_is_menu { tray(TrayClick::Menu) } else { tray(TrayClick::Activate) };
                 pill.seg_actions.push((left, Some(tray(TrayClick::Menu)), Some(tray(TrayClick::Secondary))));
+                pill.seg_tips.push(Some(Tip::Tray(it.address.clone())));
             }
             if pill.segs.is_empty() {
                 return None;
@@ -449,11 +524,13 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         }
         "workspace" => {
             pill.action = Action::Popup(Kind::AppList);
+            pill.tooltip = Some(Tip::Workspace(active_ws?));
             let f = p.font.clone().bold();
             pill.segs.push(Seg::Text(p.text.layout(&active_ws?.to_string(), &f), t.blue));
         }
         "cpu" => {
             pill.action = Action::Popup(Kind::Cpu);
+            pill.tooltip = Some(Tip::Cpu);
             pill.pad = 6.0;
             let pad = |q: &std::collections::VecDeque<f32>| {
                 let n = m.cfg.cpu.history.max(2);
@@ -461,14 +538,17 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 v.extend(q.iter().copied());
                 v
             };
+            let (freq, usage) = cpu_graph_colors(t);
             pill.segs.push(Seg::Graph {
                 w: m.cfg.cpu.graph_width as f32,
-                series: vec![(pad(&m.sys.freq_history), GRAPH_FREQ), (pad(&m.sys.cpu_history), GRAPH_USAGE)],
+                bars: Some((pad(&m.sys.freq_history), freq)),
+                areas: vec![(pad(&m.sys.cpu_history), usage)],
             });
         }
         "temperature" => {
             let c = m.sys.temp?;
             pill.action = Action::Popup(Kind::Temperature);
+            pill.tooltip = Some(Tip::Temperature);
             pill.min_content = p.layout("\u{f050f} 888°C").width;
             let col = if c >= m.cfg.temperature.warn { t.yellow } else { t.fg };
             pill.segs.push(p.text_seg(&format!("\u{f050f} {c:.0}°C"), col));
@@ -478,6 +558,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 return None;
             }
             pill.action = Action::Popup(Kind::Network);
+            pill.tooltip = Some(Tip::Network);
             let l = p.icon(m.net.glyph());
             pill.segs.push(Seg::Text(l, t.fg));
             if m.net.vpn_active() {
@@ -487,6 +568,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         }
         "notifications" => {
             pill.action = Action::Popup(Kind::Notifications);
+            pill.tooltip = Some(Tip::Notifications);
             let dnd = m.cfg.notifications.dnd;
             let g = match (dnd, m.notif.is_empty()) {
                 (true, _) => "\u{f009b}",
@@ -505,6 +587,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 return None;
             }
             pill.action = Action::Popup(Kind::Bluetooth);
+            pill.tooltip = Some(Tip::Bluetooth);
             let col = if !m.bt.powered { t.fg_muted } else if m.bt.devices.iter().any(|d| d.connected) { t.blue } else { t.fg };
             let l = p.icon(m.bt.glyph());
             pill.segs.push(Seg::Text(l, col));
@@ -512,6 +595,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         "idle" => {
             pill.action = Action::ToggleIdle;
             pill.right = Some(Action::Popup(Kind::Idle));
+            pill.tooltip = Some(Tip::Idle);
             let (g, col) = if m.idle { ("\u{f0176}", t.cyan) } else { ("\u{f06ca}", t.fg_muted) };
             let l = p.icon(g);
             pill.segs.push(Seg::Text(l, col));
@@ -521,6 +605,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 pill.segs.push(Seg::Text(l, t.fg));
                 pill.seg_actions.push((Action::ToggleIdle, Some(Action::Popup(Kind::Idle)), None));
                 pill.seg_actions.push((Action::Popup(Kind::Idle), None, None));
+                pill.seg_tips = vec![Some(Tip::Idle), Some(Tip::Profile)];
             }
         }
         "volume" => {
@@ -547,6 +632,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         "battery" => {
             let b = m.power.laptop.as_ref()?;
             pill.action = Action::Popup(Kind::Battery);
+            pill.tooltip = Some(Tip::Battery);
             pill.min_content = p.layout("\u{f0084} 100%").width;
             let charging = matches!(b.state, ChargeState::Charging | ChargeState::Full | ChargeState::PendingCharge) && !m.power.on_battery;
             let col = if b.percentage <= m.cfg.battery.crit {
@@ -559,6 +645,16 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             let glyph = services::power::battery_glyph(b.percentage, charging);
             pill.segs.push(p.text_seg(&format!("{glyph} {:.0}%", b.percentage), col));
         }
+        "tlp" => {
+            if !m.tlp.available {
+                return None;
+            }
+            pill.action = Action::Popup(Kind::Tlp);
+            pill.tooltip = Some(Tip::Tlp);
+            let g = services::profiles::Profiles::glyph(m.tlp.profile.map_or("", |p| p.arg()));
+            let l = p.icon(g);
+            pill.segs.push(Seg::Text(l, if m.tlp.manual.is_some() { t.cyan } else { t.fg }));
+        }
         "claude" => {
             let u = m.claude;
             let no_token = u.token == services::claude::Token::None;
@@ -567,6 +663,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
                 return None;
             }
             pill.action = Action::Popup(Kind::Claude);
+            pill.tooltip = Some(Tip::Claude);
             pill.min_content = p.layout("\u{f09d1}  888%").width;
             let (txt, col) = match session {
                 _ if no_token => ("n/a".to_owned(), t.fg_muted),
@@ -586,6 +683,7 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
             use services::smetrics::Health;
             let sm = m.smetrics;
             pill.action = Action::Popup(Kind::Smetrics);
+            pill.tooltip = Some(Tip::Smetrics);
             let sev_col = |s: &str| match s {
                 "critical" => t.red,
                 "warning" => t.yellow,
@@ -617,21 +715,25 @@ fn item(p: &mut Painter, key: &str, m: &Model, active_ws: Option<i64>, logo: Opt
         }
         "workspace_menu" => {
             pill.action = Action::Popup(Kind::Workspaces);
+            pill.tooltip = Some(Tip::Label("Workspaces"));
             let n = m.view.workspaces.iter().filter(|w| w.id > 0).count();
             pill.segs.push(p.text_seg(&format!("\u{f10ac}  {n}"), t.fg));
         }
         "displays" => {
             pill.action = Action::Popup(Kind::Displays);
+            pill.tooltip = Some(Tip::Label("Displays"));
             let l = p.icon("\u{f0379}");
             pill.segs.push(Seg::Text(l, t.fg));
         }
         "power" => {
             pill.action = Action::Popup(Kind::Power);
+            pill.tooltip = Some(Tip::Label("Power"));
             let l = p.icon("\u{23fb}");
             pill.segs.push(Seg::Text(l, t.fg));
         }
         "settings" => {
             pill.action = Action::Popup(Kind::Settings);
+            pill.tooltip = Some(Tip::Label("Settings"));
             let l = p.icon("\u{f0493}");
             pill.segs.push(Seg::Text(l, t.fg));
         }
@@ -661,8 +763,8 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
     let current = wins.iter().filter(|c| Some(c.workspace.id) == active_ws).min_by_key(|c| c.focus_history_id).map(|c| c.address.clone());
     let bw = button_width(wins.len(), area.w, m.cfg.bar.window_button.max_width as f32, m.cfg.bar.window_button.min_width as f32);
     let mut x = area.x;
+    let top = m.cfg.bar.position == Position::Top;
     for win in wins {
-        let label = m.labels.display_for(&win.class, &win.title);
         let active = current.as_deref() == Some(win.address.as_str());
         let r = Rect::new(x, area.y, bw, area.h);
         if r.x >= area.right() {
@@ -670,28 +772,28 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
         }
         let vis = Rect::new(r.x, r.y, r.w.min(area.right() - r.x), r.h);
         let i = bar.hits.len();
-        let joined = m.join.filter(|(s, j)| *s == bar.surface && (j.anchor.x - vis.x).abs() < 0.5).map(|(_, j)| j);
-        let corners = match joined {
+        let joined = m.join.filter(|(s, j)| *s == bar.surface && j.anchor.is_some_and(|a| (a.x - vis.x).abs() < 0.5)).map(|(_, j)| j);
+        match joined {
             Some(j) => {
-                let top = m.cfg.bar.position == Position::Top;
-                blend_anchor(p.c, &j, t, top);
-                let (r, f) = (t.radius, t.radius * (1.0 - j.t));
-                if top { Corners(r, r, f, f) } else { Corners(f, f, r, r) }
+                let lifted = Rect::new(vis.x, vis.y + lift(j.rise, top), vis.w, vis.h);
+                p.c.fill_rrect(lifted, tab_corners(t.radius, t.radius, top, true), popup_bg(t, t.popup_alpha));
+                window_label(p, m, win, lifted, active_ws);
             }
-            None => Corners::all(t.radius),
-        };
-        p.c.fill_rrect(vis, corners, if joined.is_some() { t.bg_dark } else { t.bg });
-        if active {
-            p.c.stroke_rrect(vis, corners, 2.0, t.accent);
+            None => {
+                let corners = tab_corners(t.radius, t.radius, top, p.tabs);
+                if p.tabs {
+                    tab_feet(p.c, vis, t.radius.min(BUTTON_GAP / 2.0), top, t.bg);
+                }
+                p.c.fill_rrect(vis, corners, t.bg);
+                if active {
+                    p.c.fill_rrect(vis, corners, ACTIVE);
+                }
+                if bar.hovered == Some(i) {
+                    p.c.fill_rrect(vis, corners, HOVER);
+                }
+                window_label(p, m, win, vis, active_ws);
+            }
         }
-        if bar.hovered == Some(i) {
-            p.c.fill_rrect(vis, corners, HOVER);
-        }
-        let l = p.layout(&label);
-        let inner = vis.inset(PAD_X.min(vis.w / 4.0), 0.0);
-        let tx = if l.width <= inner.w { inner.x + (inner.w - l.width) / 2.0 } else { inner.x };
-        let col = if Some(win.workspace.id) == active_ws { t.fg } else { t.fg_muted };
-        p.c.text_clipped(p.text, &l, tx, r.y + (r.h - l.height) / 2.0, col, inner);
         bar.hits.push(Hit {
             rect: vis,
             pill: vis,
@@ -700,9 +802,50 @@ fn window_buttons(bar: &mut BarState, m: &Model, p: &mut Painter, area: Rect, ac
             middle: None,
             workspace: Some(win.workspace.id),
             audio: None,
-            tooltip: None,
+            tooltip: Some(Tip::Window(win.address.clone())),
+            item: None,
         });
         x += bw + BUTTON_GAP;
+    }
+}
+
+/// A window button's label, centred (or left-aligned and clipped) in `r`.
+fn window_label(p: &mut Painter, m: &Model, win: &hypr::Client, r: Rect, active_ws: Option<i64>) {
+    let t = &m.cfg.theme;
+    let l = p.layout(&m.labels.display_for(&win.class, &win.title));
+    let inner = r.inset(PAD_X.min(r.w / 4.0), 0.0);
+    let tx = if l.width <= inner.w { inner.x + (inner.w - l.width) / 2.0 } else { inner.x };
+    let col = if Some(win.workspace.id) == active_ws { t.fg } else { t.fg_muted };
+    p.c.text_clipped(p.text, &l, tx, r.y + (r.h - l.height) / 2.0, col, inner);
+}
+
+/// Paints a popup's folder-tab content (the bar item or window button it was opened from) into
+/// `r`; the tab's shape is painted by the popup. `output` picks the active workspace.
+pub fn paint_tab(src: &TabSrc, m: &Model, output: &str, logo: Option<Rc<Pixmap>>, text: &mut TextEngine, c: &mut Canvas, r: Rect) {
+    let cfg = m.cfg;
+    let active_ws = m.view.monitors.iter().find(|mo| mo.name == output).map(|mo| mo.active_workspace.id);
+    let mut p = Painter {
+        c,
+        text,
+        font: Font::new(&cfg.general.font, cfg.general.font_size),
+        icon_font: Font::new(&cfg.general.icon_font, cfg.general.font_size + 2.0),
+        ih: r.h,
+        y: r.y,
+        tabs: true,
+    };
+    match src {
+        TabSrc::Item(key) => {
+            if let Some(pill) = item(&mut p, key, m, active_ws, logo) {
+                // Content may have changed width since the slot was laid out: centre it.
+                let x = r.x + (r.w - pill.width(r.h)) / 2.0;
+                p.pill(&pill, x, Color::rgba(0, 0, 0, 0), Corners::default(), false);
+            }
+        }
+        TabSrc::Window(addr) => {
+            if let Some(win) = m.view.clients.iter().find(|w| &w.address == addr) {
+                window_label(&mut p, m, win, r, active_ws);
+            }
+        }
     }
 }
 
@@ -716,6 +859,14 @@ mod tests {
         assert_eq!(button_width(2, 1000.0, 204.0, 48.0), 204.0);
         assert_eq!(button_width(4, 418.0, 204.0, 48.0), 100.0);
         assert_eq!(button_width(10, 100.0, 204.0, 48.0), 48.0);
+    }
+
+    #[test]
+    fn popup_bg_is_bg_under_active_tint() {
+        let t = config::Theme { bg: Color::rgba(0, 0, 0, 255), ..Default::default() };
+        // 46/255 white over black.
+        assert_eq!(popup_bg(&t, 1.0), Color::rgba(46, 46, 46, 255));
+        assert_eq!(popup_bg(&t, 0.5).a, 128);
     }
 
     #[test]

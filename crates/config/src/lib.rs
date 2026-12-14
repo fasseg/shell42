@@ -6,9 +6,11 @@
 mod color;
 pub mod edit;
 pub mod migrate;
+pub mod theme;
 mod watch;
 
 pub use color::Color;
+pub use theme::Theme;
 pub use watch::{Watcher, watch};
 
 use serde::{Deserialize, Serialize};
@@ -71,13 +73,15 @@ impl Default for Switcher {
 pub struct Overview {
     pub columns: usize,
     pub gap: u32,
+    /// Share of the space beside the bar that the workspace grid may fill.
+    pub size: f32,
     /// Image path, `auto` (hyprpaper.conf) or empty for none.
     pub wallpaper: String,
 }
 
 impl Default for Overview {
     fn default() -> Self {
-        Self { columns: 4, gap: 24, wallpaper: "auto".into() }
+        Self { columns: 4, gap: 24, size: 0.8, wallpaper: "auto".into() }
     }
 }
 
@@ -102,11 +106,13 @@ pub struct Notifications {
     pub history: usize,
     /// Do not disturb: only critical notifications pop up.
     pub dnd: bool,
+    /// Apps whose notifications don't pop up (critical ones still do); they still reach the center.
+    pub muted: Vec<String>,
 }
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { position: Corner::TopRight, width: 380, max_visible: 5, default_timeout_ms: 5000, history: 100, dnd: false }
+        Self { position: Corner::TopRight, width: 380, max_visible: 5, default_timeout_ms: 5000, history: 100, dnd: false, muted: Vec::new() }
     }
 }
 
@@ -308,49 +314,6 @@ impl Default for General {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Theme {
-    pub bg: Color,
-    pub bg_dark: Color,
-    pub bg_highlight: Color,
-    pub fg: Color,
-    pub fg_muted: Color,
-    pub muted: Color,
-    pub cyan: Color,
-    pub blue: Color,
-    pub yellow: Color,
-    pub red: Color,
-    pub green: Color,
-    pub accent: Color,
-    pub radius: f32,
-    pub anim_ms: u32,
-    pub popup_alpha: f32,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        let c = |s: &str| Color::parse(s).expect("valid default color");
-        Self {
-            bg: c("#2C3947"),
-            bg_dark: c("#13141e"),
-            bg_highlight: c("#24283b"),
-            fg: c("#c8cee0"),
-            fg_muted: c("#808080"),
-            muted: c("#444b6a"),
-            cyan: c("#0db9d7"),
-            blue: c("#7aa2f7"),
-            yellow: c("#e0af68"),
-            red: c("#f7768e"),
-            green: c("#9ece6a"),
-            accent: c("#547A95"),
-            radius: 10.0,
-            anim_ms: 250,
-            popup_alpha: 0.95,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Position {
@@ -362,8 +325,11 @@ pub enum Position {
 #[serde(default)]
 pub struct Bar {
     pub position: Position,
-    pub height: u32,
     pub item_height: u32,
+    /// Stripe along the screen edge that the items stand on; 0 = floating pills.
+    pub stripe: u32,
+    /// Space between the items and the panel's other edges.
+    pub padding: u32,
     pub spacing: u32,
     /// Output names to show a bar on; `"*"` = all.
     pub outputs: Vec<String>,
@@ -373,6 +339,12 @@ pub struct Bar {
 }
 
 impl Bar {
+    /// Surface height (and exclusive zone): items plus stripe and padding.
+    pub fn height(&self) -> u32 {
+        let edge = if self.stripe > 0 { self.stripe } else { self.padding };
+        self.item_height + edge + self.padding
+    }
+
     pub fn on_output(&self, name: &str) -> bool {
         self.outputs.iter().any(|o| o == "*" || o == name)
     }
@@ -380,7 +352,7 @@ impl Bar {
 
 pub const DEFAULT_ITEMS: &[&str] = &[
     "app_menu", "workspace", "windows", "tray", "cpu", "temperature", "claude", "volume",
-    "network", "bluetooth", "battery", "smetrics", "notifications", "idle", "clock",
+    "network", "bluetooth", "battery", "tlp", "smetrics", "notifications", "idle", "clock",
     "workspace_menu", "displays", "power",
 ];
 
@@ -388,8 +360,9 @@ impl Default for Bar {
     fn default() -> Self {
         Self {
             position: Position::Bottom,
-            height: 52,
             item_height: 36,
+            stripe: 8,
+            padding: 8,
             spacing: 10,
             outputs: vec!["*".into()],
             items: DEFAULT_ITEMS.iter().map(|s| (*s).into()).collect(),
@@ -456,7 +429,11 @@ pub fn config_path() -> PathBuf {
 impl Config {
     /// Every setting with its default value, as TOML (`shell42 default-config`).
     pub fn default_toml() -> String {
-        let body = toml::to_string_pretty(&Self::default()).expect("defaults serialize");
+        let body = toml::to_string_pretty(&Self::default()).expect("defaults serialize").replacen(
+            "[theme]\n",
+            "[theme]\n# `name` picks a theme (`shell42 msg themes`); colour keys set here override it.\n",
+            1,
+        );
         format!(
             "# shell42 defaults (`shell42 default-config`). Copy what you want to change into\n\
              # ~/.config/shell42/config.toml; missing keys keep these values.\n\n{body}"
@@ -496,11 +473,12 @@ mod tests {
     #[test]
     fn partial_and_unknown_keys() {
         let c = Config::parse(
-            "[bar]\nheight = 40\nitems = [\"clock\"]\n[theme]\nbg = \"#000000\"\n[future]\nx = 1\n",
+            "[bar]\npadding = 4\nitems = [\"clock\"]\n[theme]\nbg = \"#000000\"\n[future]\nx = 1\n",
             Path::new("x"),
         )
         .unwrap();
-        assert_eq!(c.bar.height, 40);
+        assert_eq!(c.bar.padding, 4);
+        assert_eq!(c.bar.height(), 48);
         assert_eq!(c.bar.item_height, 36);
         assert_eq!(c.bar.items, vec!["clock"]);
         assert_eq!(c.theme.bg, Color::parse("#000").unwrap());
@@ -509,7 +487,7 @@ mod tests {
 
     #[test]
     fn bad_value_is_error() {
-        assert!(Config::parse("[bar]\nheight = \"tall\"", Path::new("x")).is_err());
+        assert!(Config::parse("[bar]\nitem_height = \"tall\"", Path::new("x")).is_err());
         assert!(Config::parse("[theme]\nbg = \"#zzz\"", Path::new("x")).is_err());
     }
 

@@ -2,7 +2,7 @@
 # Builds the working tree two levels up (uncommitted changes included); pkgver from git.
 
 pkgname=shell42
-pkgver=0.1.0.r18.9a9dff2
+pkgver=0.1.0.r20.54e32af
 pkgrel=1
 pkgdesc='Native Hyprland desktop shell: bar, popups, notifications, launcher, switcher, overview'
 arch=(x86_64)
@@ -26,7 +26,8 @@ optdepends=(
     'nwg-displays: "Arrange displays" in the displays popup'
 )
 # makepkg LTO turns C deps (ring) into GCC bitcode the Rust link step cannot read; Cargo does its own thin LTO.
-options=(!lto)
+# No -debug split package: the release profile strips symbols anyway.
+options=(!lto !debug)
 
 _repo="$(cd -- "$startdir/../.." && pwd)"
 

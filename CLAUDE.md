@@ -11,8 +11,8 @@ shell42 is a native Hyprland desktop shell. It is a single Rust process that ren
 ## Commands
 
 ```sh
-cargo build                          # debug build (the overview is very slow in debug; use --release to judge it)
-cargo build --release
+cargo build                          # optimised, no debug info (debug builds are disabled in Cargo.toml)
+cargo build --release                # fat LTO, stripped; use this to judge speed and size
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- daemon                  # second instance refuses to start (single-instance check)
@@ -53,7 +53,7 @@ Add dependencies with `cargo add` (latest version) and commit `Cargo.lock`.
 - `ctx.animate(surface, dur)` keeps frames coming while an animation runs.
 - Popups:
   - Each popup is its own Overlay layer surface. Its content is built immediate-mode into `Op`s and `Hit`s by `popup::rebuild`, then replayed in `paint`.
-  - Bar popups slide out of the bar, and the bar paints the bridge to the anchor pill. Dialogs (`is_dialog`) are centred and take the keyboard exclusively.
+  - Bar popups are folders: the bar element they came from (`TabSrc`, via `bar::Hit::item`) rides on the popup as a tab, painted live by `bar::paint_tab`. While it travels, the bar paints the element lifted by `Join::rise`, and the popup surface takes over at the bar's edge (`popup::folder` holds the geometry). Inside the bar, the bar paints the popup's background (`Join::fill`) behind its items, so the popup slides out from behind them. Popups without a visible element just slide. Dialogs (`is_dialog`) are centred and take the keyboard exclusively.
   - A shield surface closes the popup on outside clicks. It is a 1×1 buffer stretched by `wp_viewport` (`LayerSpec::solid`); a full-size transparent buffer cost ~15 MB.
   - Only one popup is open at a time, on any output.
 

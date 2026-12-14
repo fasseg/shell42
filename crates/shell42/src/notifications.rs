@@ -12,6 +12,10 @@ use ui::{Anchor, Corners, KeyboardMode, Layer, LayerSpec, Pixmap, Rect, SurfaceI
 
 /// Ids at or above this are the shell's own alerts (never signalled over D-Bus).
 pub const INTERNAL_BASE: u32 = 0xF000_0000;
+/// App names of the shell's own alerts, one per kind so each can be muted alone.
+pub const APP_SHELL: &str = "shell42";
+pub const APP_BATTERY: &str = "Battery";
+pub const APP_TEMPERATURE: &str = "Temperature";
 const PAD: f32 = 12.0;
 const ICON: f32 = 40.0;
 pub const GAP: f32 = 8.0;
@@ -80,8 +84,18 @@ pub fn age(time: i64) -> String {
     }
 }
 
+/// The name a notification is muted by: the app name, else the desktop entry.
+pub fn mute_key(n: &Notif) -> Option<&str> {
+    [n.app_name.as_str(), n.desktop_entry.as_str()].into_iter().find(|s| !s.is_empty())
+}
+
+pub fn is_muted(n: &Notif, muted: &[String]) -> bool {
+    mute_key(n).is_some_and(|k| muted.iter().any(|m| m == k))
+}
+
 /// Lays out one card at `u.y`; `body_lines` caps the body. Clicking runs the default action.
-pub fn card(u: &mut Ui, m: &Model, n: &Notif, body_lines: u8, images: &HashMap<u32, Rc<Pixmap>>) {
+/// One notification; `mute` adds the mute button (center only).
+pub fn card(u: &mut Ui, m: &Model, n: &Notif, body_lines: u8, images: &HashMap<u32, Rc<Pixmap>>, mute: bool) {
     let t = u.t;
     let x0 = u.pad;
     let w = u.inner();
@@ -130,8 +144,14 @@ pub fn card(u: &mut Ui, m: &Model, n: &Notif, body_lines: u8, images: &HashMap<u
 
     let mut y = y0 + PAD;
     let close_x = x0 + w - PAD - 16.0;
-    u.ops.push(Op::Text(head.clone(), tx, y, t.fg_muted, Rect::new(tx, y, (close_x - ago.width - 8.0 - tx).max(0.0), head.height)));
-    u.text_at(ago.clone(), close_x - 6.0 - ago.width, y, t.fg_muted);
+    // Mute sits left of the close button; the age moves left of it.
+    let mute = mute.then(|| mute_key(n)).flatten().filter(|k| !m.cfg.notifications.muted.iter().any(|x| x == k));
+    let right = if mute.is_some() { close_x - 24.0 } else { close_x };
+    u.ops.push(Op::Text(head.clone(), tx, y, t.fg_muted, Rect::new(tx, y, (right - ago.width - 8.0 - tx).max(0.0), head.height)));
+    u.text_at(ago.clone(), right - 6.0 - ago.width, y, t.fg_muted);
+    if let Some(k) = mute {
+        u.glyph_button(right, y - 2.0, "\u{f009b}", t.fg_muted, t.yellow, PAction::NotifMute(k.to_owned()));
+    }
     u.glyph_button(close_x, y - 2.0, "\u{f0156}", t.fg_muted, t.red, PAction::NotifDismiss(n.id));
     y += head.height + 4.0;
     u.ops.push(Op::Text(summary.clone(), tx, y, t.fg, Rect::new(tx, y, tw, summary.height)));
@@ -163,7 +183,7 @@ pub fn rebuild(s: &mut Stack, m: &Model, history: &[Notif], images: &HashMap<u32
     u.y = 0.0;
     for p in &s.popups {
         if let Some(n) = history.iter().rev().find(|n| n.id == p.id) {
-            card(&mut u, m, n, 4, images);
+            card(&mut u, m, n, 4, images, false);
         }
     }
     let h = (u.y - GAP).max(1.0);
@@ -199,7 +219,7 @@ pub fn center(m: &Model, u: &mut Ui) {
     u.row(Some(("\u{f0e25}", t.fg)), "Clear all", None, PAction::NotifClearAll, false);
     u.y += 4.0;
     for n in m.notif.iter().rev().take(50) {
-        card(u, m, n, 6, m.notif_images);
+        card(u, m, n, 6, m.notif_images, true);
     }
 }
 

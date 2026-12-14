@@ -5,7 +5,7 @@ with tiny-skia and cosmic-text on wlr-layer-shell surfaces. It is the successor 
 shell42.
 
 - **Bar** per output with these items: app menu, workspace, per-window buttons, tray, CPU,
-  temperature, Claude usage, volume, network, Bluetooth, battery, server metrics,
+  temperature, Claude usage, volume, network, Bluetooth, battery, TLP power profile, server metrics,
   notifications, keep awake, clock, workspace menu, displays, power and settings.
 - **Popups** for every bar item, with keyboard navigation (Tab, arrows, Enter, Esc).
 - **Network:** NetworkManager Wi-Fi scan and join. Its own secret agent handles VPN and
@@ -58,6 +58,10 @@ another daemon owns the name. Stop mako (or dunst) for it to take over. If mako 
 D-Bus activation, uninstall it or mask it, e.g.
 `ln -s /dev/null ~/.local/share/dbus-1/services/fr.emersion.mako.service`.
 
+**TLP:** the `tlp` item shows the profile from `/run/tlp` and hides itself until TLP has run.
+Its popup changes the profile, switching and charging through `pkexec tlp …`, so a polkit agent must
+be running.
+
 **Logi Bolt batteries** need the udev rule. Re-plug the receiver or run
 `sudo udevadm trigger -s hidraw` after installing it.
 
@@ -88,6 +92,8 @@ hl.bind("ALT + Tab", hl.dsp.global("shell42:switcher"))
 | `quit` | stop the shell |
 | `launcher`, `passmenu`, `clipboard` | toggle that picker |
 | `settings` | toggle the settings dialog |
+| `themes` | list the built-in and installed themes |
+| `theme [<name>]` | print the current theme, or switch to `<name>` (this clears colour overrides) |
 | `clipboard wipe` | clear the clipboard history |
 | `osd volume\|mic\|brightness\|capslock` | show that OSD |
 | `brightness up\|down\|<percent>` | set brightness through logind (no root) and show the OSD |
@@ -103,7 +109,7 @@ hl.bind("ALT + Tab", hl.dsp.global("shell42:switcher"))
 
 Names for `popup <name>`: `app_menu`, `app_list`, `workspaces`, `cpu`, `temperature`, `claude`,
 `volume`, `network`, `battery`, `smetrics`, `calendar`, `displays`, `power`, `settings`, `prefs`,
-`bluetooth`, `idle`, `launcher`, `clipboard`, `passmenu`, `notifications`, `logout`, `reboot`,
+`bluetooth`, `idle`, `tlp`, `launcher`, `clipboard`, `passmenu`, `notifications`, `logout`, `reboot`,
 `poweroff`.
 
 ## Configuration
@@ -115,6 +121,26 @@ Settings live in `~/.config/shell42/config.toml`.
 - Changes apply as soon as the file is saved.
 - An invalid file is rejected: the previous config stays in use and you get a notification.
 - The settings dialog (the bar cog → *All settings…*) edits the same file in place.
+
+### Themes
+
+`theme.name` picks the palette. These themes are built in: `default`, `tokyo-night`,
+`catppuccin-mocha`, `gruvbox-dark`, `nord`, `dracula`, `rose-pine`, `everforest` and
+`solarized-dark`. Colour keys set under `[theme]` override the chosen theme. Picking a theme in the
+settings dialog (*Themes* tab) or with `shell42 msg theme <name>` removes those overrides.
+
+To install a theme, drop `<name>.toml` into `~/.config/shell42/themes/`,
+`~/.local/share/shell42/themes/` or `/usr/share/shell42/themes/` (packages). Earlier directories
+win, and a file shadows a built-in theme with the same name. The file holds the same keys as
+`[theme]`, all optional, and can start from a built-in theme:
+
+```toml
+inherits = "nord"
+accent = "#b48ead"
+radius = 6.0
+```
+
+Edits to a theme file are not watched; run `shell42 msg reload` to apply them.
 
 Other files:
 

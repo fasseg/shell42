@@ -8,6 +8,7 @@ pub mod prefs;
 pub mod ui;
 
 use crate::bar::Model;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use ui::{Hit, Op};
 use ::ui::{Anchor, Ctx, KeyboardMode, Layer, LayerSpec, OutputRef, Point, Rect, SurfaceId, TextEngine};
@@ -38,6 +39,8 @@ pub enum Kind {
     Bluetooth,
     /// Keep-awake toggle and power profiles.
     Idle,
+    /// TLP profile, switching mode and charge control.
+    Tlp,
     /// NetworkManager password prompt.
     Secret(services::nm_agent::SecretRequest),
     Launcher,
@@ -69,6 +72,7 @@ impl Kind {
             "prefs" => Self::Prefs,
             "bluetooth" => Self::Bluetooth,
             "idle" => Self::Idle,
+            "tlp" => Self::Tlp,
             "launcher" => Self::Launcher,
             "clipboard" => Self::Clipboard,
             "passmenu" => Self::Pass,
@@ -144,6 +148,7 @@ pub enum PAction {
     /// Toggle the idle inhibitor.
     Idle,
     Profile(String),
+    Tlp(services::tlp::TlpCmd),
     SecretSubmit,
     /// Show/hide the typed secret.
     Reveal,
@@ -158,6 +163,8 @@ pub enum PAction {
     NotifAction(u32, String),
     NotifDismiss(u32),
     NotifClearAll,
+    /// Mute an app's notifications (its name as in `notifications.muted`).
+    NotifMute(String),
     Dnd,
     PrefTab(usize),
     /// Write a config value (dotted path).
@@ -182,6 +189,8 @@ pub struct State {
     pub tab: usize,
     pub editing: Option<&'static str>,
     pub error: Option<String>,
+    /// Settings: themes listed by the picker, read when its tab opens.
+    pub themes: Vec<config::Theme>,
 }
 
 /// Dialogs are centred cards over a dimmed output instead of sliding out of the bar.
@@ -205,8 +214,42 @@ pub fn on_path(cmd: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(first).is_file()))
 }
 
+/// The bar element a popup wears as its folder tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TabSrc {
+    /// Bar item key (`bar.items`).
+    Item(String),
+    /// Window button, by address.
+    Window(String),
+}
+
+/// Folder layout in popup-surface coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Folder {
+    pub tab: Rect,
+    /// Content area.
+    pub body: Rect,
+    /// Slide distance at which the tab sits exactly in its bar slot.
+    pub travel: f32,
+}
+
+/// `anchor` is the tab's slot (bar-local), `x` the popup's left edge, `w`×`h` the body,
+/// `bar_h` the bar height. The tab sits on the body's edge facing away from the bar.
+pub fn folder(anchor: Rect, x: f32, w: f32, h: f32, bar_h: f32, top: bool) -> Folder {
+    let tab_x = anchor.x - x;
+    if top {
+        Folder { body: Rect::new(0.0, 0.0, w, h), tab: Rect::new(tab_x, h, anchor.w, anchor.h), travel: h + bar_h - anchor.y }
+    } else {
+        Folder { body: Rect::new(0.0, anchor.h, w, h), tab: Rect::new(tab_x, 0.0, anchor.w, anchor.h), travel: h + anchor.bottom() }
+    }
+}
+
 pub struct Open {
     pub kind: Kind,
+    /// Folder tab (bar popups opened from a visible bar element).
+    pub tab: Option<TabSrc>,
+    pub top: bool,
+    pub bar_h: f32,
     pub output: String,
     pub bar: SurfaceId,
     pub surface: SurfaceId,
@@ -234,12 +277,16 @@ pub struct Open {
     pub st: State,
 }
 
-/// Geometry the bar needs to blend the anchor pill into the popup.
+/// What the bar paints for the open popup: its background passing behind the items, and the
+/// anchor lifted out of its slot in step with it.
 #[derive(Debug, Clone, Copy)]
 pub struct Join {
-    pub anchor: Rect,
-    /// 0 = detached, 1 = fully joined.
-    pub t: f32,
+    /// The tab's slot, if the popup wears one.
+    pub anchor: Option<Rect>,
+    /// How far the tab has left its slot.
+    pub rise: f32,
+    /// The popup's background inside the bar, bar-local.
+    pub fill: Rect,
 }
 
 fn out_cubic(p: f32) -> f32 {
@@ -258,18 +305,59 @@ impl Open {
         (self.started.elapsed().as_secs_f32() / anim.as_secs_f32()).clamp(0.0, 1.0)
     }
 
-    /// Distance the popup is pushed back into the bar (h = hidden, 0 = fully out).
+    /// The folder layout, if this popup wears a tab.
+    pub fn folder(&self) -> Option<Folder> {
+        (self.tab.is_some() && !is_dialog(&self.kind)).then(|| folder(self.anchor, self.x, self.w, self.h, self.bar_h, self.top))
+    }
+
+    /// Body offset inside the surface (the tab sits above it on a bottom bar).
+    pub fn body_off(&self) -> f32 {
+        self.folder().map_or(0.0, |f| f.body.y)
+    }
+
+    /// Surface height: body plus tab.
+    pub fn surf_h(&self) -> f32 {
+        self.h + self.folder().map_or(0.0, |f| f.tab.h)
+    }
+
+    /// The body's background run on over the bar to the output edge, in surface coordinates.
+    /// The surface stops at the bar; the bar paints the rest behind its items (`Join::fill`).
+    fn fill(&self) -> Rect {
+        let (off, ext) = (self.body_off(), if is_dialog(&self.kind) { 0.0 } else { self.bar_h });
+        let y = if self.top { off - ext } else { off };
+        Rect::new(0.0, y, self.w, self.h + ext)
+    }
+
+    /// Distance the popup is pushed back behind the bar (travel = hidden, 0 = fully out).
     pub fn slide(&self, anim: Duration) -> f32 {
         let p = self.progress(anim);
+        let travel = self.folder().map_or(self.h + self.bar_h, |f| f.travel);
         match self.closing {
-            None => self.h * (1.0 - out_cubic(p)),
-            Some(from) => from + (self.h - from) * in_cubic(p),
+            None => travel * (1.0 - out_cubic(p)),
+            Some(from) => from + (travel - from) * in_cubic(p),
         }
     }
 
-    pub fn join(&self, anim: Duration) -> Join {
-        let t = if self.h > 0.0 && !is_dialog(&self.kind) { 1.0 - self.slide(anim) / self.h } else { 0.0 };
-        Join { anchor: self.anchor, t }
+    pub fn join(&self, anim: Duration) -> Option<Join> {
+        if is_dialog(&self.kind) {
+            return None;
+        }
+        let s = self.slide(anim);
+        let f = self.folder();
+        // Surface to bar-local: a bottom bar starts at the surface's bottom edge, a top bar ends
+        // at its top edge; the slide pushes towards the output edge.
+        let dy = if self.top { self.bar_h - s } else { s - self.surf_h() };
+        let fill = self.fill();
+        Some(Join {
+            anchor: f.map(|_| self.anchor),
+            rise: f.map_or(0.0, |f| (f.travel - s).max(0.0)),
+            fill: Rect::new(self.x, fill.y + dy, fill.w, fill.h),
+        })
+    }
+
+    /// Whether a surface-local point is on the tab (at rest).
+    pub fn on_tab(&self, p: Point) -> bool {
+        self.folder().is_some_and(|f| f.tab.contains(p))
     }
 
     pub fn max_scroll(&self) -> f32 {
@@ -278,7 +366,7 @@ impl Open {
 
     /// Hit under a surface-local point.
     pub fn hit_at(&self, p: Point) -> Option<&Hit> {
-        let p = Point { x: p.x, y: p.y + self.scroll };
+        let p = Point { x: p.x, y: p.y + self.scroll - self.body_off() };
         self.hits.iter().rev().find(|h| h.rect.contains(p))
     }
 
@@ -306,7 +394,7 @@ pub fn width(kind: &Kind, st: &State, cfg: &config::Config) -> f32 {
         Kind::Smetrics => 420.0,
         Kind::WindowMenu(_) | Kind::Settings => 240.0,
         Kind::Power => 200.0,
-        Kind::Workspaces | Kind::Idle => 300.0,
+        Kind::Workspaces | Kind::Idle | Kind::Tlp => 300.0,
         Kind::Network => 340.0,
         Kind::Notifications => cfg.notifications.width.max(200) as f32 + 20.0,
          _ => WIDTH_DEFAULT,
@@ -315,7 +403,8 @@ pub fn width(kind: &Kind, st: &State, cfg: &config::Config) -> f32 {
 
 /// Builds the popup's content into `o` and returns the content height.
 pub fn rebuild(o: &mut Open, m: &Model, text: &mut TextEngine) -> f32 {
-    let pointer = o.pointer.map(|p| Point { x: p.x, y: p.y + o.scroll });
+    let off = o.body_off();
+    let pointer = o.pointer.map(|p| Point { x: p.x, y: p.y + o.scroll - off });
     let mut u = ui::Ui::new(text, m.cfg, o.w, pointer, o.sel);
     content::build(&o.kind, m, &mut o.st, &mut u);
     let h = u.height();
@@ -368,10 +457,14 @@ pub fn shield_spec(dialog: bool) -> LayerSpec {
     }
 }
 
-/// Horizontal placement: centred on the anchor, kept on the output.
-pub fn place_x(anchor: Rect, w: f32, out_w: f32) -> f32 {
+/// Horizontal placement: centred on the anchor, kept on the output. With a tab, the tab also
+/// stays `margin` inside the body where the output allows (it must sit exactly over its slot).
+pub fn place_x(anchor: Rect, w: f32, out_w: f32, tab_margin: Option<f32>) -> f32 {
     let x = anchor.x + anchor.w / 2.0 - w / 2.0;
-    x.min(out_w - w - 4.0).max(4.0)
+    match tab_margin {
+        None => x.min(out_w - w - 4.0).max(4.0),
+        Some(m) => x.min(anchor.x - m).max(anchor.right() + m - w).min(out_w - w).max(0.0),
+    }
 }
 
 /// Creates the popup + shield surfaces.
@@ -383,13 +476,19 @@ pub fn create<A: ::ui::App>(
     bar: SurfaceId,
     kind: Kind,
     anchor: Rect,
+    tab: Option<TabSrc>,
     out_size: (f32, f32),
     serial: u64,
 ) -> Open {
+    let tab = tab.filter(|_| !is_dialog(&kind));
     let w = width(&kind, &State::default(), m.cfg);
-    let x = place_x(anchor, w, out_size.0);
+    let x = place_x(anchor, w, out_size.0, tab.as_ref().map(|_| m.cfg.theme.radius));
+    let tab_h = if tab.is_some() { anchor.h } else { 0.0 };
     let mut o = Open {
         kind,
+        tab,
+        top: m.cfg.bar.position == config::Position::Top,
+        bar_h: m.cfg.bar.height() as f32,
         output: output.name.clone(),
         bar,
         surface: bar,
@@ -399,7 +498,7 @@ pub fn create<A: ::ui::App>(
         w,
         h: 0.0,
         content_h: 0.0,
-        max_h: (out_size.1 - m.cfg.bar.height as f32 - 40.0).max(120.0),
+        max_h: (out_size.1 - m.cfg.bar.height() as f32 - tab_h - 40.0).max(120.0),
         out_w: out_size.0,
         started: Instant::now(),
         closing: None,
@@ -418,43 +517,102 @@ pub fn create<A: ::ui::App>(
     o.h = ch.min(o.max_h).round();
     let dialog = is_dialog(&o.kind);
     o.shield = ctx.create_layer(output, &shield_spec(dialog));
-    o.surface = ctx.create_layer(output, &if dialog { dialog_spec(w, o.h) } else { popup_spec(m.cfg, x, w, o.h) });
+    o.surface = ctx.create_layer(output, &if dialog { dialog_spec(w, o.h) } else { popup_spec(m.cfg, x, w, o.surf_h()) });
     o
 }
 
-/// Paints the popup surface: background and content, slid towards the bar.
-pub fn paint(o: &Open, cfg: &config::Config, text: &mut TextEngine, c: &mut ::ui::Canvas) {
-    let t = &cfg.theme;
+/// Paints the popup surface: the folder (body plus tab) and content, slid towards the bar.
+/// `logo` is the bar's app-menu logo, for an app-menu tab.
+pub fn paint(o: &Open, m: &Model, logo: Option<Rc<::ui::Pixmap>>, text: &mut TextEngine, c: &mut ::ui::Canvas) {
+    let t = &m.cfg.theme;
     let anim = Duration::from_millis(t.anim_ms as u64);
-    let dir = match cfg.bar.position {
-        config::Position::Bottom => 1.0,
-        config::Position::Top => -1.0,
-    };
-    let slide = if is_dialog(&o.kind) { 0.0 } else { o.slide(anim) * dir };
+    let dir = if o.top { -1.0 } else { 1.0 };
+    let dialog = is_dialog(&o.kind);
+    let slide = if dialog { 0.0 } else { o.slide(anim) * dir };
+    let folder = o.folder();
+    let off = o.body_off();
+    let k = ::ui::Corners::all(t.radius);
+    // Bar popups run square into the output edge.
+    let r = t.radius;
+    let fk = if dialog { k } else if o.top { ::ui::Corners(0.0, 0.0, r, r) } else { ::ui::Corners(r, r, 0.0, 0.0) };
     c.set_offset(0.0, slide);
     // The settings dialog is a working window: opaque.
-    let bg = t.bg.with_alpha(if o.kind == Kind::Prefs { 1.0 } else { t.popup_alpha });
-    // The app menu draws its own two panels.
-    if o.kind == Kind::AppMenu {
-        let lh = o.h;
-        c.fill_rrect(Rect::new(0.0, 0.0, 220.0, lh), ::ui::Corners::all(t.radius), bg);
-        if o.w > 220.0 {
-            c.fill_rrect(Rect::new(226.0, 0.0, o.w - 226.0, lh), ::ui::Corners::all(t.radius), bg);
-        }
-    } else {
-        c.fill_rrect(Rect::new(0.0, 0.0, o.w, o.h), ::ui::Corners::all(t.radius), bg);
+    let bg = crate::bar::popup_bg(t, if o.kind == Kind::Prefs { 1.0 } else { t.popup_alpha });
+    // The app menu draws its own two panels; the tab sits on the left one.
+    let app_menu = o.kind == Kind::AppMenu;
+    let fill = o.fill();
+    let main = Rect { w: if app_menu { o.w.min(220.0) } else { o.w }, ..fill };
+    match folder {
+        Some(f) => c.fill_tabbed(main, f.tab, r, r, !o.top, 0.0, bg),
+        None => c.fill_rrect(main, fk, bg),
     }
-    if is_dialog(&o.kind) {
-        c.stroke_rrect(Rect::new(0.0, 0.0, o.w, o.h), ::ui::Corners::all(t.radius), 1.0, t.muted);
+    if app_menu && o.w > 220.0 {
+        c.fill_rrect(Rect { x: 226.0, w: o.w - 226.0, ..fill }, fk, bg);
     }
-    c.set_offset(0.0, slide - o.scroll);
+    if dialog {
+        c.stroke_rrect(main, k, 1.0, t.muted);
+    }
+    if let (Some(f), Some(src)) = (folder, &o.tab) {
+        crate::bar::paint_tab(src, m, &o.output, logo, text, c, f.tab);
+    }
+    // Scrolled content must not run over the tab.
+    c.set_clip((folder.is_some() && o.max_scroll() > 0.0).then(|| Rect::new(0.0, off, o.w, o.h)));
+    c.set_offset(0.0, slide + off - o.scroll);
     ui::paint_ops(&o.ops, c, text);
+    c.set_offset(0.0, slide);
+    c.set_clip(None);
     if o.max_scroll() > 0.0 {
         let track = o.h - 2.0 * t.radius;
         let thumb = (track * o.h / o.content_h).max(24.0);
-        let y = t.radius + (track - thumb) * o.scroll / o.max_scroll();
-        c.set_offset(0.0, slide);
-        c.fill_rrect(Rect::new(o.w - 5.0, y, 3.0, thumb), ::ui::Corners::all(1.5), t.muted);
+        let y = off + t.radius + (track - thumb) * o.scroll / o.max_scroll();
+        c.fill_rrect(Rect::new(o.w - 5.0, y, 3.0, thumb), k, t.muted);
     }
     c.set_offset(0.0, 0.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bottom bar 52 high, items 36 high at y = 8 (stripe 8, padding 8).
+    const SLOT: Rect = Rect { x: 500.0, y: 8.0, w: 60.0, h: 36.0 };
+
+    #[test]
+    fn bottom_bar_tab_rides_on_top() {
+        let x = place_x(SLOT, 300.0, 1920.0, Some(10.0));
+        let f = folder(SLOT, x, 300.0, 200.0, 52.0, false);
+        assert_eq!(f.tab, Rect::new(SLOT.x - x, 0.0, 60.0, 36.0));
+        assert_eq!(f.body, Rect::new(0.0, 36.0, 300.0, 200.0));
+        // Pushed down by `travel`, the tab's top lands on the slot: the surface (36 + 200 high)
+        // ends at the bar's top edge, and the slot starts 8 below it.
+        assert_eq!(f.tab.y + f.travel, 36.0 + 200.0 + SLOT.y);
+    }
+
+    #[test]
+    fn top_bar_tab_hangs_below() {
+        let f = folder(SLOT, 400.0, 300.0, 200.0, 52.0, true);
+        assert_eq!(f.body, Rect::new(0.0, 0.0, 300.0, 200.0));
+        assert_eq!(f.tab, Rect::new(100.0, 200.0, 60.0, 36.0));
+        // Pushed up by `travel`, the tab lands on the slot (bar above the surface's top edge).
+        assert_eq!(f.tab.y - f.travel, SLOT.y - 52.0);
+    }
+
+    #[test]
+    fn tab_stays_over_its_slot_near_edges() {
+        // Centred, with room for the corner radius on both sides.
+        let x = place_x(SLOT, 300.0, 1920.0, Some(10.0));
+        assert_eq!(x, 500.0 + 30.0 - 150.0);
+        // Left edge: the popup may touch the output edge but never shifts the tab off its slot.
+        let left = Rect::new(8.0, 8.0, 36.0, 36.0);
+        let x = place_x(left, 220.0, 1920.0, Some(10.0));
+        assert_eq!(x, 0.0);
+        assert_eq!(folder(left, x, 220.0, 100.0, 52.0, false).tab.x, 8.0);
+        // Right edge.
+        let right = Rect::new(1920.0 - 8.0 - 36.0, 8.0, 36.0, 36.0);
+        let x = place_x(right, 200.0, 1920.0, Some(10.0));
+        assert_eq!(x, 1920.0 - 200.0);
+        assert_eq!(x + folder(right, x, 200.0, 100.0, 52.0, false).tab.x, right.x);
+        // Without a tab, the old 4 px output margin.
+        assert_eq!(place_x(left, 220.0, 1920.0, None), 4.0);
+    }
 }

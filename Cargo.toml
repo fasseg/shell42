@@ -11,8 +11,22 @@ rust-version = "1.100"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# Small, fast binary.
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+incremental = false
+
+# No debug builds: `cargo build`/`test`/`clippy` also produce optimised code without debug info,
+# so target/ stays small and the overview is usable without --release.
+[profile.dev]
+opt-level = 2
+debug = false
+strip = "debuginfo"
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package."*"]
+opt-level = 3

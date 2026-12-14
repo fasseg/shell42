@@ -23,7 +23,7 @@ impl Profiles {
         match name {
             "power-saver" => "\u{f032a}",
             "performance" => "\u{f04c5}",
-            _ => "\u{f0a7a}",
+            _ => "\u{f05d1}",
         }
     }
 }

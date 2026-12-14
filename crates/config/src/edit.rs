@@ -6,6 +6,11 @@ use toml_edit::{DocumentMut, Item, Table, Value};
 /// Sets `keys` (e.g. `["bar", "items"]`) to `value` in the file at `path`, creating
 /// tables as needed. Refuses edits that would not load; the write is atomic (temp file + rename).
 pub fn set(path: &Path, keys: &[&str], value: impl Into<Value>) -> std::io::Result<()> {
+    set_and_clear(path, keys, value, &[])
+}
+
+/// Like [`set`], and also removes the sibling keys `clear` from the same table in one write.
+pub fn set_and_clear(path: &Path, keys: &[&str], value: impl Into<Value>, clear: &[&str]) -> std::io::Result<()> {
     let (last, tables) = keys.split_last().ok_or_else(|| std::io::Error::other("empty key"))?;
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -17,6 +22,9 @@ pub fn set(path: &Path, keys: &[&str], value: impl Into<Value>) -> std::io::Resu
     for k in tables {
         let item = t.entry(k).or_insert_with(|| Item::Table(Table::new()));
         t = item.as_table_mut().ok_or_else(|| std::io::Error::other(format!("{k} is not a table")))?;
+    }
+    for k in clear {
+        t.remove(k);
     }
     t[last] = Item::Value(value.into());
     let out = doc.to_string();
@@ -51,7 +59,7 @@ impl From<Val> for Value {
     }
 }
 
-/// Current value at a dotted path (`"bar.height"`) of `cfg`.
+/// Current value at a dotted path (`"bar.stripe"`) of `cfg`.
 pub fn get(cfg: &crate::Config, path: &str) -> Option<Val> {
     let mut v = toml::Value::try_from(cfg).ok()?;
     for k in path.split('.') {
@@ -78,7 +86,7 @@ mod tests {
     #[test]
     fn get_paths() {
         let c = crate::Config::default();
-        assert_eq!(get(&c, "bar.height"), Some(Val::Int(52)));
+        assert_eq!(get(&c, "bar.stripe"), Some(Val::Int(8)));
         assert_eq!(get(&c, "notifications.position"), Some(Val::Str("top-right".into())));
         assert_eq!(get(&c, "theme.bg"), Some(Val::Str("#2c3947".into())));
         assert!(matches!(get(&c, "osd.kinds"), Some(Val::List(l)) if l.len() == 4));
@@ -89,10 +97,10 @@ mod tests {
     fn refuses_invalid() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
-        std::fs::write(&p, "[bar]\nheight = 40\n").unwrap();
+        std::fs::write(&p, "[bar]\nitem_height = 40\n").unwrap();
         assert!(set(&p, &["theme", "bg"], "nope").is_err());
-        assert!(set(&p, &["bar", "height"], "tall").is_err());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[bar]\nheight = 40\n");
+        assert!(set(&p, &["bar", "item_height"], "tall").is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[bar]\nitem_height = 40\n");
     }
 
     #[test]
@@ -107,5 +115,17 @@ mod tests {
         let c = crate::Config::parse(&t, &p).unwrap();
         assert_eq!(c.bar.items, ["clock", "power"]);
         assert_eq!(c.temperature.sensor, "k10temp");
+    }
+
+    #[test]
+    fn set_clears_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[theme]\nbg = \"#000000\"\nradius = 4.0\n").unwrap();
+        set_and_clear(&p, &["theme", "name"], "nord", crate::theme::COLOR_KEYS).unwrap();
+        let c = crate::Config::load(&p).unwrap();
+        assert_eq!(c.theme.name, "nord");
+        assert_eq!(c.theme.bg, crate::theme::builtin("nord").unwrap().bg);
+        assert_eq!(c.theme.radius, 4.0);
     }
 }

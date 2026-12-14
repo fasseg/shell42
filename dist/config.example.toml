@@ -10,6 +10,8 @@ terminal = "ghostty"
 file_manager = "thunar"
 
 [theme]
+# `name` picks a theme (`shell42 msg themes`); colour keys set here override it.
+name = "default"
 bg = "#2c3947"
 bg_dark = "#13141e"
 bg_highlight = "#24283b"
@@ -28,8 +30,9 @@ popup_alpha = 0.95
 
 [bar]
 position = "bottom"
-height = 52
 item_height = 36
+stripe = 8
+padding = 8
 spacing = 10
 outputs = ["*"]
 items = [
@@ -44,6 +47,7 @@ items = [
     "network",
     "bluetooth",
     "battery",
+    "tlp",
     "smetrics",
     "notifications",
     "idle",
@@ -128,6 +132,7 @@ max_visible = 5
 default_timeout_ms = 5000
 history = 100
 dnd = false
+muted = []
 
 [switcher]
 mru = true
@@ -141,4 +146,5 @@ timeout_s = 5
 [overview]
 columns = 4
 gap = 24
+size = 0.8
 wallpaper = "auto"

@@ -1,7 +1,7 @@
 //! The async half of the shell: one small tokio runtime on its own thread. Services publish
 //! `Update`s through a sink closure; the UI thread never blocks on D-Bus or the network.
 
-use crate::{audio, bluetooth, clipboard, claude, logi, network, nm_agent, notify, power, profiles, smetrics, tray};
+use crate::{audio, bluetooth, clipboard, claude, logi, network, nm_agent, notify, power, profiles, smetrics, tlp, tray};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ pub enum Update {
     /// NetworkManager withdrew a request (close its dialog).
     SecretDone(u64),
     Profiles(profiles::Profiles),
+    Tlp(tlp::Tlp),
     Clipboard(Vec<clipboard::Entry>),
     /// A new or replacing notification.
     Notify(notify::Notif),
@@ -40,6 +41,7 @@ pub struct Services {
     smetrics: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     claude: Arc<claude::Trigger>,
     logi: Arc<tokio::sync::Notify>,
+    tlp: Arc<tokio::sync::Notify>,
     bt: tokio::sync::mpsc::UnboundedSender<bluetooth::BtCmd>,
     net_watch: Arc<network::Watch>,
     secrets: Arc<nm_agent::Pending>,
@@ -58,6 +60,7 @@ impl Services {
         let smetrics_on = cfg.bar.items.iter().any(|i| i == "smetrics");
         let tray_on = cfg.bar.items.iter().any(|i| i == "tray");
         let bt_on = cfg.bar.items.iter().any(|i| i == "bluetooth");
+        let tlp_on = cfg.bar.items.iter().any(|i| i == "tlp");
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
         let (sm_tx, sm_rx) = tokio::sync::mpsc::unbounded_channel();
         let (bt_tx, bt_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -66,6 +69,8 @@ impl Services {
         let ct = claude_trigger.clone();
         let logi_trigger = Arc::new(tokio::sync::Notify::new());
         let lt = logi_trigger.clone();
+        let tlp_trigger = Arc::new(tokio::sync::Notify::new());
+        let tt = tlp_trigger.clone();
         let net_watch = Arc::new(network::Watch::default());
         let nw = net_watch.clone();
         let secrets = Arc::new(nm_agent::Pending::default());
@@ -92,6 +97,9 @@ impl Services {
                 if bt_on {
                     tokio::spawn(supervise("bluez", sink.clone(), move |s| bluetooth::run(s, bt_rx.clone())));
                 }
+                if tlp_on {
+                    tokio::spawn(tlp::run(sink.clone(), tt));
+                }
                 if tray_on {
                     tokio::spawn(tray::run(sink.clone(), tray_rx));
                 }
@@ -104,7 +112,7 @@ impl Services {
                 std::future::pending::<()>().await;
             });
         })?;
-        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, net_watch, secrets, nm_conn: Default::default(), notifier, sink: own_sink, bt: bt_tx })
+        Ok(Self { rt: handle, tray: tray_tx, smetrics: sm_tx, claude: claude_trigger, logi: logi_trigger, tlp: tlp_trigger, net_watch, secrets, nm_conn: Default::default(), notifier, sink: own_sink, bt: bt_tx })
     }
 
     /// Applies a NetworkManager change over D-Bus (fire and forget).
@@ -157,6 +165,15 @@ impl Services {
             if let Err(e) = profiles::set(&name).await {
                 log::warn!("power profile {name}: {e}");
             }
+        });
+    }
+
+    /// Runs a TLP command (authorised by polkit), then re-reads its state.
+    pub fn tlp(&self, cmd: tlp::TlpCmd) {
+        let wake = self.tlp.clone();
+        self.rt.spawn(async move {
+            tlp::exec(cmd).await;
+            wake.notify_one();
         });
     }
 

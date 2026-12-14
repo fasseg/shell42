@@ -35,6 +35,7 @@ pub fn build(kind: &Kind, m: &Model, st: &mut State, u: &mut Ui) {
         Kind::Confirm(c) => confirm(*c, u),
         Kind::Bluetooth => bluetooth(m, u),
         Kind::Idle => idle(m, u),
+        Kind::Tlp => tlp(m, u),
         Kind::Secret(r) => secret(r, st, u),
         Kind::Launcher => super::picker::launcher(m, st, u),
         Kind::Clipboard => super::picker::clipboard(m, st, u),
@@ -320,7 +321,8 @@ fn cpu(m: &Model, u: &mut Ui) {
     u.text_at(b.clone(), cx - 12.0 - b.width, y, t.fg_muted);
     u.y += a.height + 6.0;
     let hist = |q: &std::collections::VecDeque<f32>| q.iter().copied().collect::<Vec<f32>>();
-    u.graph(&[(hist(&s.cpu_history), Color::rgba(0xE8, 0xED, 0xF2, 230)), (hist(&s.freq_history), Color::rgba(0xC2, 0xA5, 0x6D, 200))], 48.0);
+    let (freq, usage) = crate::bar::cpu_graph_colors(t);
+    u.graph(Some((hist(&s.freq_history), freq)), &[(hist(&s.cpu_history), usage)], 48.0);
     if !s.governors.is_empty() {
         u.sep();
         header(u, "Governor");
@@ -694,6 +696,40 @@ fn idle(m: &Model, u: &mut Ui) {
             u.row(Some((g, if on { t.cyan } else { t.fg })), name, on.then_some((CHECK, t.cyan)), PAction::Profile(name.clone()), on);
         }
     }
+}
+
+fn tlp(m: &Model, u: &mut Ui) {
+    use services::tlp::{Profile, TlpCmd};
+    let t = u.t;
+    let s = m.tlp;
+    header(u, "TLP");
+    let src = match s.on_ac {
+        Some(true) => "AC",
+        Some(false) => "Battery",
+        None => "Unknown",
+    };
+    u.kv("Power source", src, t.fg);
+    u.kv("Switching", if s.manual.is_some() { "Pinned" } else { "Automatic" }, t.fg);
+    u.sep();
+    header(u, "Profile");
+    for p in Profile::ALL {
+        let on = s.profile == Some(p);
+        let g = services::profiles::Profiles::glyph(p.arg());
+        u.row(Some((g, if on { t.cyan } else { t.fg })), p.label(), on.then_some((CHECK, t.cyan)), PAction::Tlp(TlpCmd::Profile(p)), on);
+    }
+    u.sep();
+    header(u, "Switching");
+    let auto = s.manual.is_none();
+    u.row(Some(("\u{f006a}", if auto { t.cyan } else { t.fg })), "Automatic", auto.then_some((CHECK, t.cyan)), PAction::Tlp(TlpCmd::Auto), auto);
+    u.row(Some(("\u{f06a5}", t.fg)), "Pin AC profile", None, PAction::Tlp(TlpCmd::Ac), false);
+    u.row(Some(("\u{f0079}", t.fg)), "Pin battery profile", None, PAction::Tlp(TlpCmd::Bat), false);
+    if m.power.laptop.is_some() {
+        u.sep();
+        header(u, "Battery");
+        u.row(Some(("\u{f0085}", t.fg)), "Charge to 100% once", None, PAction::Tlp(TlpCmd::FullCharge), false);
+        u.row(Some(("\u{f062e}", t.fg)), "Restore charge thresholds", None, PAction::Tlp(TlpCmd::SetCharge), false);
+    }
+    u.small("Changes ask polkit for authorisation.", t.muted);
 }
 
 fn secret(r: &services::nm_agent::SecretRequest, st: &State, u: &mut Ui) {
@@ -1276,6 +1312,7 @@ pub const ITEM_LABELS: &[(&str, &str)] = &[
     ("network", "Network"),
     ("bluetooth", "Bluetooth"),
     ("battery", "Battery"),
+    ("tlp", "TLP power"),
     ("smetrics", "Server metrics"),
     ("notifications", "Notifications"),
     ("idle", "Keep awake"),

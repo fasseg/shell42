@@ -28,6 +28,8 @@ pub enum F {
     Flags(&'static [&'static str]),
     /// Comma-separated strings.
     List,
+    /// String list shown one entry per row, each with a remove button labelled with the str.
+    Removable(&'static str),
 }
 
 pub struct Field {
@@ -55,8 +57,10 @@ const fn flt(min: f64, max: f64, step: f64) -> F {
     F::Float { min, max, step }
 }
 
+/// Tab index of the theme picker (no schema fields).
+pub const THEMES_TAB: usize = 1;
 /// Tab index of the bar item editor (no schema fields).
-pub const ITEMS_TAB: usize = 3;
+pub const ITEMS_TAB: usize = 4;
 
 pub const TABS: &[Tab] = &[
     Tab {
@@ -71,8 +75,9 @@ pub const TABS: &[Tab] = &[
             f("general.file_manager", "File manager", F::Text),
         ],
     },
+    Tab { name: "Themes", icon: "\u{f03d8}", fields: &[] },
     Tab {
-        name: "Theme",
+        name: "Colours",
         icon: "\u{f03d8}",
         fields: &[
             f("theme.bg", "Background", F::Color),
@@ -97,8 +102,9 @@ pub const TABS: &[Tab] = &[
         icon: "\u{f10a9}",
         fields: &[
             f("bar.position", "Position", F::Choice(&["top", "bottom"])),
-            f("bar.height", "Height", int(24, 120, 2)),
             f("bar.item_height", "Item height", int(16, 100, 2)),
+            f("bar.stripe", "Stripe width (0 = off)", int(0, 40, 1)),
+            f("bar.padding", "Padding", int(0, 40, 1)),
             f("bar.spacing", "Spacing", int(0, 40, 1)),
             f("bar.outputs", "Outputs (* = all)", F::List),
             sec("Window buttons"),
@@ -159,6 +165,7 @@ pub const TABS: &[Tab] = &[
             f("notifications.default_timeout_ms", "Timeout (ms)", int(1000, 60_000, 500)),
             f("notifications.history", "History size", int(0, 1000, 10)),
             f("notifications.dnd", "Do not disturb", F::Bool),
+            f("notifications.muted", "Muted apps", F::Removable("Unmute")),
         ],
     },
     Tab {
@@ -191,6 +198,7 @@ pub const TABS: &[Tab] = &[
             sec("Overview"),
             f("overview.columns", "Columns", int(1, 8, 1)),
             f("overview.gap", "Gap", int(0, 100, 2)),
+            f("overview.size", "Size (share of screen)", flt(0.3, 1.0, 0.05)),
             f("overview.wallpaper", "Wallpaper (auto = hyprpaper)", F::Text),
         ],
     },
@@ -323,7 +331,8 @@ fn text_box(u: &mut Ui, r: Rect, value: &str, editing: Option<&str>, action: PAc
     }
 }
 
-fn control(u: &mut Ui, fd: &Field, v: Option<&Val>, st: &State, cx: f32, y: f32) {
+/// Paints a field's control; returns the rows it took (more than one for `Removable`).
+fn control(u: &mut Ui, fd: &Field, v: Option<&Val>, st: &State, cx: f32, y: f32) -> usize {
     let t = u.t;
     let r = Rect::new(cx, y + (ROW - CTRL_H) / 2.0, CTRL_W, CTRL_H);
     let small = u.small.clone();
@@ -379,7 +388,27 @@ fn control(u: &mut Ui, fd: &Field, v: Option<&Val>, st: &State, cx: f32, y: f32)
             text_box(u, Rect::new(cx + CTRL_H + 8.0, r.y, CTRL_W - CTRL_H - 8.0, r.h), &s, editing, PAction::PrefEdit(fd.key));
         }
         F::Text | F::List => text_box(u, r, &show(fd.kind, v), editing, PAction::PrefEdit(fd.key)),
+        F::Removable(verb) => {
+            let items: &[String] = match v {
+                Some(Val::List(l)) => l,
+                _ => &[],
+            };
+            let font = u.font.clone();
+            if items.is_empty() {
+                text(u, "None", &font, cx, y + ROW / 2.0, t.fg_muted, r);
+                return 1;
+            }
+            let bw = 90.0;
+            for (i, it) in items.iter().enumerate() {
+                let ry = r.y + i as f32 * (ROW + 2.0);
+                text(u, it, &font, cx, ry + CTRL_H / 2.0, t.fg, Rect::new(cx, ry, CTRL_W - bw - 8.0, CTRL_H));
+                let rest: Vec<String> = items.iter().filter(|x| *x != it).cloned().collect();
+                button(u, Rect::new(r.right() - bw, ry, bw, CTRL_H), verb, &small, PAction::PrefSet(fd.key, Val::List(rest)), false);
+            }
+            return items.len();
+        }
     }
+    1
 }
 
 fn items_editor(m: &Model, u: &mut Ui, x: f32, w: f32) {
@@ -432,6 +461,45 @@ fn items_editor(m: &Model, u: &mut Ui, x: f32, w: f32) {
     }
 }
 
+/// Cards for the built-in and installed themes; a click writes `theme.name`.
+fn theme_picker(m: &Model, st: &State, u: &mut Ui, x: f32, w: f32) {
+    let t = u.t;
+    let (small, font) = (u.small.clone(), u.font.clone());
+    let hint = "Colours set in the Colours tab override the theme. Picking a theme clears them.";
+    text(u, hint, &small, x, u.y + 8.0, t.fg_muted, Rect::new(x, u.y - 4.0, w, 30.0));
+    u.y += 26.0;
+    let (cols, gap, card_h) = (2usize, 10.0, 54.0);
+    let cw = (w - gap * (cols - 1) as f32) / cols as f32;
+    let bottom = H - 48.0;
+    for (i, th) in st.themes.iter().enumerate() {
+        let r = Rect::new(x + (i % cols) as f32 * (cw + gap), u.y + (i / cols) as f32 * (card_h + gap), cw, card_h);
+        if r.bottom() > bottom {
+            let more = format!("{} more in the themes folders; use `shell42 msg theme <name>`", st.themes.len() - i);
+            text(u, &more, &small, x, bottom + 6.0, t.fg_muted, Rect::new(x, bottom - 4.0, w, 20.0));
+            break;
+        }
+        let active = th.name == m.cfg.theme.name;
+        let hov = u.hit(r, PAction::PrefSet("theme.name", Val::Str(th.name.clone())), None, true);
+        // Each card is painted in its own theme.
+        u.rect(r, Corners::all(8.0), th.bg);
+        let (bw, bc) = if active { (2.0, t.cyan) } else if hov { (1.0, t.accent) } else { (1.0, t.muted) };
+        u.ops.push(Op::Stroke(r, Corners::all(8.0), bw, bc));
+        let inner = r.inset(12.0, 0.0);
+        text(u, &th.name, &font, inner.x, r.y + 18.0, th.fg, inner);
+        let sw = 14.0;
+        let swatches = [th.accent, th.cyan, th.blue, th.green, th.yellow, th.red, th.fg_muted, th.bg_dark];
+        for (j, c) in swatches.iter().enumerate() {
+            let s = Rect::new(inner.x + j as f32 * (sw + 4.0), r.y + 31.0, sw, sw);
+            u.rect(s, Corners::all(3.0), *c);
+        }
+        if active {
+            let icon = u.icon.clone();
+            let l = u.lay("\u{f012c}", &icon);
+            u.ops.push(Op::Text(l.clone(), r.right() - 12.0 - l.width, r.y + (r.h - l.height) / 2.0, th.fg, r));
+        }
+    }
+}
+
 pub fn build(m: &Model, st: &State, u: &mut Ui) {
     let t = u.t;
     u.pad = 0.0;
@@ -464,6 +532,8 @@ pub fn build(m: &Model, st: &State, u: &mut Ui) {
     u.y = 56.0;
     if st.tab == ITEMS_TAB {
         items_editor(m, u, x, w);
+    } else if st.tab == THEMES_TAB {
+        theme_picker(m, st, u, x, w);
     }
     let cx = x + w - CTRL_W;
     for fd in tab.fields {
@@ -476,8 +546,8 @@ pub fn build(m: &Model, st: &State, u: &mut Ui) {
         }
         let v = config::edit::get(m.cfg, fd.key);
         text(u, fd.label, &font, x, u.y + ROW / 2.0, t.fg, Rect::new(x, u.y, cx - x - 10.0, ROW));
-        control(u, fd, v.as_ref(), st, cx, u.y);
-        u.y += ROW + 2.0;
+        let rows = control(u, fd, v.as_ref(), st, cx, u.y);
+        u.y += rows as f32 * (ROW + 2.0);
     }
 
     // Footer: errors, else the file and a hint.
@@ -513,6 +583,7 @@ mod tests {
             }
         }
         assert_eq!(TABS[ITEMS_TAB].name, "Bar items");
+        assert_eq!(TABS[THEMES_TAB].name, "Themes");
     }
 
     #[test]

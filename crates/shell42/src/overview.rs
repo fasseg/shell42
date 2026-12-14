@@ -126,8 +126,10 @@ pub struct Tile {
     pub rect: Rect,
 }
 
-/// Grid of `mon`'s workspaces on a `w`×`h` surface.
-pub fn layout(view: &HyprView, mon: &Monitor, cfg: &config::Overview, w: f32, h: f32) -> Vec<Tile> {
+/// Grid of `mon`'s workspaces on a `w`×`h` surface, filling `overview.size` of the space
+/// beside the bar (the surface covers the bar too).
+pub fn layout(view: &HyprView, mon: &Monitor, full: &config::Config, w: f32, h: f32) -> Vec<Tile> {
+    let cfg = &full.overview;
     let mut ids: Vec<i64> = view.workspaces.iter().filter(|ws| ws.id > 0 && ws.monitor == mon.name).map(|ws| ws.id).collect();
     ids.sort_unstable();
     if ids.is_empty() {
@@ -139,10 +141,14 @@ pub fn layout(view: &HyprView, mon: &Monitor, cfg: &config::Overview, w: f32, h:
     let gap = cfg.gap as f32;
     let (mw, mh) = logical(mon);
     let aspect = mh / mw;
-    let tw = (w * 0.4).min((w * 0.9 - (cols - 1) as f32 * gap) / cols as f32).min(((h * 0.9 - (rows - 1) as f32 * gap) / rows as f32) / aspect);
+    let bar = if full.bar.on_output(&mon.name) { (full.bar.height() as f32).min(h / 2.0) } else { 0.0 };
+    let (top, avail_h) = (if full.bar.position == config::Position::Top { bar } else { 0.0 }, h - bar);
+    let size = cfg.size.clamp(0.1, 1.0);
+    let (bw, bh) = (w * size, avail_h * size);
+    let tw = ((bw - (cols - 1) as f32 * gap) / cols as f32).min(((bh - (rows - 1) as f32 * gap) / rows as f32) / aspect).max(1.0);
     let th = tw * aspect;
     let gh = rows as f32 * th + (rows - 1) as f32 * gap;
-    let y0 = (h - gh) / 2.0;
+    let y0 = top + (avail_h - gh) / 2.0;
     ids.iter()
         .enumerate()
         .map(|(i, &ws)| {
@@ -176,7 +182,7 @@ pub fn paint(c: &mut Canvas, text: &mut TextEngine, p: &WsPaint, mon: &Monitor, 
     let (w, h) = c.size();
     c.clear(Color::rgba(0, 0, 0, 0));
     c.fill_rect(Rect::new(0.0, 0.0, w, h), th.bg_dark.with_alpha(0.85));
-    let tiles = layout(p.view, mon, &cfg.overview, w, h);
+    let tiles = layout(p.view, mon, cfg, w, h);
     let hover = pointer.map(|pt| hit(p.view, mon, &tiles, pt));
     let r = th.radius;
     for t in &tiles {

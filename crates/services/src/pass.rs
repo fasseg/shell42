@@ -154,11 +154,16 @@ async fn feed(cmd: &mut Command, data: &[u8]) -> io::Result<()> {
     if st.success() { Ok(()) } else { Err(io::Error::other(format!("{prog} failed ({st})"))) }
 }
 
+/// `wtype` argv: 10 ms per key, text from stdin. No `-s`: wtype rejects 0 ("Invalid sleep
+/// time") and we wait before spawning it anyway.
+const WTYPE_ARGS: [&str; 3] = ["-d", "10", "-"];
+
 /// Types the entry's first line with `wtype` after `delay` (time for the target to get focus).
+/// wtype's stderr stays closed: its messages can name keysyms of the secret.
 pub async fn type_first_line(entry: &str, store: &Path, delay: Duration) -> io::Result<()> {
     let line = first_line(entry, store).await?;
     tokio::time::sleep(delay).await;
-    feed(Command::new("wtype").args(["-s", "0", "-d", "10", "-"]), &line).await
+    feed(Command::new("wtype").args(WTYPE_ARGS), &line).await
 }
 
 /// Copies the entry's first line to the clipboard, marked sensitive.
@@ -199,6 +204,14 @@ mod tests {
         assert_eq!(store_dir_with("$UNSET", get), PathBuf::from("/env/store"));
         let no_env = |k: &str| (k == "HOME").then(|| "/home/u".to_owned());
         assert_eq!(store_dir_with("", no_env), PathBuf::from("/home/u/.password-store"));
+    }
+
+    #[test]
+    fn wtype_times_nonzero() {
+        // wtype exits with "Invalid sleep time" on a 0 ms `-s`/`-d`, before typing anything.
+        for w in WTYPE_ARGS.windows(2).filter(|w| matches!(w[0], "-s" | "-d")) {
+            assert_ne!(w[1].parse::<u32>().unwrap(), 0, "{w:?}");
+        }
     }
 
     #[test]

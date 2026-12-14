@@ -10,7 +10,8 @@ config = { version = "0.1.0", path = "../config" }
 cosmic-text = "0.19.0"
 freedesktop-icons = "0.4.0"
 log = "0.4.35"
-resvg = "0.50.0"
+# Icons render with an empty font DB, so the text stack would be dead weight.
+resvg = { version = "0.50.0", default-features = false, features = ["raster-images"] }
 smithay-client-toolkit = "0.21.1"
 thiserror = "2.0.21"
 tiny-skia = "0.12.0"

@@ -15,6 +15,7 @@ pub enum Op {
     Text(Rc<TextLayout>, f32, f32, Color, Rect),
     Image(Rc<Pixmap>, Rect),
     Graph(Rect, Vec<f32>, Color),
+    Bars(Rect, Vec<f32>, Color),
 }
 
 pub fn paint_ops(ops: &[Op], c: &mut Canvas, text: &mut TextEngine) {
@@ -25,6 +26,7 @@ pub fn paint_ops(ops: &[Op], c: &mut Canvas, text: &mut TextEngine) {
             Op::Text(l, x, y, col, clip) => c.text_clipped(text, l, *x, *y, *col, *clip),
             Op::Image(pm, r) => c.pixmap(pm, *r),
             Op::Graph(r, v, col) => c.fill_graph(*r, v, *col),
+            Op::Bars(r, v, col) => c.fill_bars(*r, v, *col),
         }
     }
 }
@@ -240,11 +242,15 @@ impl<'a> Ui<'a> {
         r
     }
 
-    pub fn graph(&mut self, series: &[(Vec<f32>, Color)], h: f32) {
+    /// Framed graph: `bars` behind, `areas` on top.
+    pub fn graph(&mut self, bars: Option<(Vec<f32>, Color)>, areas: &[(Vec<f32>, Color)], h: f32) {
         let r = Rect::new(self.pad, self.y, self.inner(), h);
         self.ops.push(Op::Rect(r, Corners::all(6.0), self.t.bg_dark));
         let g = r.inset(4.0, 4.0);
-        for (v, c) in series {
+        if let Some((v, c)) = bars {
+            self.ops.push(Op::Bars(g, v, c));
+        }
+        for (v, c) in areas {
             self.ops.push(Op::Graph(g, v.clone(), *c));
         }
         self.y += h + 8.0;

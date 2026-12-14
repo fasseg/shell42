@@ -31,6 +31,7 @@ macro_rules! model {
             logi: &$s.logi,
             bt: &$s.bt,
             profiles: &$s.profiles,
+            tlp: &$s.tlp,
             idle: $s.idle,
             recent: &$s.recent,
             clip: &$s.clip,
@@ -80,6 +81,7 @@ pub struct ShellApp {
     logi: services::logi::LogiState,
     bt: services::bluetooth::BtState,
     profiles: services::profiles::Profiles,
+    tlp: services::tlp::Tlp,
     /// Idle inhibitor on (held by the first bar's surface).
     idle: bool,
     osd: Option<crate::osd::Osd>,
@@ -134,6 +136,7 @@ impl ShellApp {
         // Restored entries' senders are gone: move them to the internal id range so new
         // D-Bus ids (which restart at 1) never collide with them.
         let mut history = crate::notifications::load_history();
+        history.retain(|n| !crate::notifications::is_muted(n, &cfg.notifications.muted));
         let mut internal_next = crate::notifications::INTERNAL_BASE;
         for n in &mut history {
             internal_next += 1;
@@ -155,6 +158,7 @@ impl ShellApp {
             logi: Default::default(),
             bt: Default::default(),
             profiles: Default::default(),
+            tlp: Default::default(),
             idle: cfg.power.idle_inhibit_default,
             secrets: Default::default(),
             thumbs: Default::default(),
@@ -258,7 +262,9 @@ impl ShellApp {
                     services::Update::Audio(a) => {
                         let change = crate::osd::audio_change(&self.audio, &a);
                         self.audio = a;
-                        if let Some(k) = change {
+                        // The volume popup shows the levels itself; mapping the OSD over it steals its next click.
+                        let in_popup = self.popup.as_ref().is_some_and(|o| o.kind == Kind::Volume);
+                        if let Some(k) = change.filter(|_| !in_popup) {
                             self.osd_audio(ctx, k);
                         }
                     }
@@ -266,6 +272,7 @@ impl ShellApp {
                     services::Update::Logi(l) => self.logi = l,
                     services::Update::Bluetooth(b) => self.bt = b,
                     services::Update::Profiles(p) => self.profiles = p,
+                    services::Update::Tlp(t) => self.tlp = t,
                     services::Update::Secret(r) => {
                         self.secrets.push_back(r);
                         self.next_secret(ctx);
@@ -315,6 +322,9 @@ impl ShellApp {
             ["launcher"] => self.toggle_picker(ctx, Kind::Launcher),
             ["passmenu"] => self.toggle_picker(ctx, Kind::Pass),
             ["settings"] => self.toggle_picker(ctx, Kind::Prefs),
+            ["themes"] => config::theme::list().iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join("\n"),
+            ["theme"] => self.cfg.theme.name.clone(),
+            ["theme", name] => self.set_theme(ctx, name),
             ["clipboard"] => self.toggle_picker(ctx, Kind::Clipboard),
             ["clipboard", "wipe"] => {
                 if let Some(s) = &self._services {
@@ -418,10 +428,22 @@ impl ShellApp {
             Ok(cfg) => {
                 log::info!("config reloaded");
                 let geometry_changed = cfg.bar.position != self.cfg.bar.position
-                    || cfg.bar.height != self.cfg.bar.height
+                    || cfg.bar.height() != self.cfg.bar.height()
                     || cfg.bar.outputs != self.cfg.bar.outputs;
                 self.sampler.sensor = Some(cfg.temperature.sensor.clone());
                 self.cfg = cfg;
+                // Apps muted in the file or the settings dialog leave the history too.
+                let n = self.history.len();
+                let muted = &self.cfg.notifications.muted;
+                self.history.retain(|h| !crate::notifications::is_muted(h, muted));
+                if self.history.len() != n {
+                    let hist = &self.history;
+                    if let Some(s) = self.stack.as_mut() {
+                        s.popups.retain(|p| hist.iter().any(|h| h.id == p.id));
+                    }
+                    self.stack_refresh(ctx);
+                    self.history_changed(ctx);
+                }
                 if geometry_changed {
                     let outputs: Vec<OutputRef> = self.bars.drain(..).map(|b| {
                         ctx.destroy(b.surface);
@@ -440,7 +462,7 @@ impl ShellApp {
             }
             Err(e) => {
                 log::error!("{e}; keeping previous config");
-                self.notify_internal(ctx, "Config error, keeping the previous one", &e.to_string(), false);
+                self.notify_internal(ctx, crate::notifications::APP_SHELL, "Config error, keeping the previous one", &e.to_string(), false);
             }
         }
     }
@@ -530,7 +552,7 @@ impl ShellApp {
     /// `at` = screen coordinates of the click (hint for tray items); `bar`/`anchor` = origin.
     fn act(&mut self, ctx: &mut Ctx<Self>, action: &Action, at: (i32, i32), bar: usize, anchor: Rect) {
         let res = match action {
-            Action::FocusWindow(addr) => self.hypr.dispatch(&format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{addr}")))),
+            Action::FocusWindow(addr) => self.hypr.eval(&focus_flash_lua(addr, self.cfg.theme.fg)),
             Action::Popup(kind) => {
                 self.toggle_popup(ctx, bar, kind.clone(), anchor);
                 Ok(())
@@ -570,6 +592,26 @@ fn trim_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+const FLASH_MS: u32 = 400;
+
+/// Focuses a window without warping the cursor (`cursor.no_warps` is held only around the
+/// dispatch), then lights its border up in `color` for `FLASH_MS`.
+fn focus_flash_lua(addr: &str, color: config::Color) -> String {
+    let w = hypr::lua_str(&format!("address:{addr}"));
+    let col = hypr::lua_str(&format!("rgba({:02x}{:02x}{:02x}ff)", color.r, color.g, color.b));
+    let prop = |v: &str| format!("hl.dispatch(hl.dsp.window.set_prop({{ window = {w}, prop = \"active_border_color\", value = {v} }}))");
+    format!(
+        "local nw = hl.get_config(\"cursor.no_warps\") \
+         hl.config({{ cursor = {{ no_warps = true }} }}) \
+         hl.dispatch(hl.dsp.focus({{ window = {w} }})) \
+         hl.config({{ cursor = {{ no_warps = nw == true }} }}) \
+         {} \
+         hl.timer(function() {} end, {{ timeout = {FLASH_MS}, type = \"oneshot\" }})",
+        prop(&col),
+        prop("\"unset\""),
+    )
 }
 
 /// `hl.monitor` merges into the existing rule, so only `disabled` changes.
@@ -633,8 +675,8 @@ impl ShellApp {
 
     /// Tracks the hovered pill; shows its tooltip after a delay.
     fn hover_tooltip(&mut self, ctx: &mut Ctx<Self>, bar: SurfaceId, hit: Option<(bar::Tip, Rect)>) {
-        let same = match (&self.tooltip, hit) {
-            (Some(t), Some((tip, r))) => t.bar == bar && t.tip == tip && t.anchor == r,
+        let same = match (&self.tooltip, &hit) {
+            (Some(t), Some((tip, r))) => t.bar == bar && t.tip == *tip && t.anchor == *r,
             (None, None) => true,
             _ => false,
         };
@@ -661,13 +703,16 @@ impl ShellApp {
             return;
         }
         let Some(t) = self.tooltip.as_ref().filter(|t| t.serial == serial && t.surface.is_none()) else { return };
-        let (bar_s, anchor, tip) = (t.bar, t.anchor, t.tip);
+        let (bar_s, anchor, tip) = (t.bar, t.anchor, t.tip.clone());
         let Some(b) = self.bars.iter().find(|b| b.surface == bar_s) else { return };
         let output = b.output.clone();
         let Some(((bw, _), _)) = ctx.geometry(bar_s) else { return };
         let m = model!(self, None);
-        let (w, h) = crate::tooltip::size(tip, &m, &mut ctx.text);
-        let x = popup::place_x(anchor, w, bw as f32);
+        if crate::tooltip::text(&tip, &m).is_empty() {
+            return;
+        }
+        let (w, h) = crate::tooltip::size(&tip, &m, &mut ctx.text);
+        let x = popup::place_x(anchor, w, bw as f32, None);
         let s = ctx.create_layer(&output, &crate::tooltip::spec(&self.cfg, x, w, h));
         if let Some(t) = self.tooltip.as_mut() {
             t.surface = Some(s);
@@ -729,8 +774,13 @@ impl ShellApp {
             }
             _ => {}
         }
+        // The bar element the popup came from becomes its folder tab.
+        let tab = match &kind {
+            Kind::WindowMenu(addr) => Some(popup::TabSrc::Window(addr.clone())),
+            _ => b.hits.iter().find(|h| h.pill == anchor).and_then(|h| h.item.clone()).map(popup::TabSrc::Item),
+        };
         let m = model!(self, None);
-        let o = popup::create(ctx, &m, &output, surface, kind, anchor, (bw as f32, out_h), self.popup_gen);
+        let o = popup::create(ctx, &m, &output, surface, kind, anchor, tab, (bw as f32, out_h), self.popup_gen);
         let anim = self.anim();
         ctx.animate(o.surface, anim);
         ctx.animate(surface, anim);
@@ -786,6 +836,10 @@ impl ShellApp {
 
     fn on_notify(&mut self, ctx: &mut Ctx<Self>, mut n: services::notify::Notif) {
         use services::notify::Urgency;
+        // Muted apps are dropped outright, critical or not: no popup, no history.
+        if crate::notifications::is_muted(&n, &self.cfg.notifications.muted) {
+            return;
+        }
         match n.image.take().and_then(|i| crate::notifications::pixmap(&i)) {
             Some(pm) => {
                 self.notif_images.insert(n.id, pm);
@@ -815,13 +869,13 @@ impl ShellApp {
         self.history_changed(ctx);
     }
 
-    /// Shell-originated notification (battery, temperature).
-    fn notify_internal(&mut self, ctx: &mut Ctx<Self>, summary: &str, body: &str, critical: bool) {
+    /// Shell-originated notification; `app` (a `notifications::APP_*`) is what muting matches.
+    fn notify_internal(&mut self, ctx: &mut Ctx<Self>, app: &str, summary: &str, body: &str, critical: bool) {
         use services::notify::{Notif, Urgency};
         self.internal_next = self.internal_next.wrapping_add(1).max(crate::notifications::INTERNAL_BASE);
         let n = Notif {
             id: self.internal_next,
-            app_name: "shell42".into(),
+            app_name: app.into(),
             icon: String::new(),
             summary: summary.into(),
             body: body.into(),
@@ -851,7 +905,7 @@ impl ShellApp {
         if level > self.battery_alert && notify {
             let critical = level == 2;
             let summary = if critical { "Battery critically low" } else { "Battery low" };
-            self.notify_internal(ctx, summary, &format!("{pct:.0}% remaining — plug in the charger."), critical);
+            self.notify_internal(ctx, crate::notifications::APP_BATTERY, summary, &format!("{pct:.0}% remaining — plug in the charger."), critical);
         }
         // Re-arm once charging or well above the warning level.
         if level == 0 && (!discharging || pct > warn + 2.0) {
@@ -866,7 +920,7 @@ impl ShellApp {
         let c = &self.cfg.temperature;
         if !self.temp_alert && t >= c.crit {
             self.temp_alert = true;
-            self.notify_internal(ctx, "High temperature", &format!("CPU at {t:.0}°C."), true);
+            self.notify_internal(ctx, crate::notifications::APP_TEMPERATURE, "High temperature", &format!("CPU at {t:.0}°C."), true);
         } else if self.temp_alert && t < c.warn {
             self.temp_alert = false;
         }
@@ -1002,6 +1056,30 @@ impl ShellApp {
         }
     }
 
+    /// Adds `app` to `notifications.muted` and hides its open popups.
+    fn notif_mute(&mut self, ctx: &mut Ctx<Self>, app: &str) {
+        if self.cfg.notifications.muted.iter().any(|m| m == app) {
+            return;
+        }
+        let mut muted = self.cfg.notifications.muted.clone();
+        muted.push(app.to_owned());
+        if let Err(e) = config::edit::set_list(&config::config_path(), &["notifications", "muted"], &muted) {
+            log::warn!("mute: {e}");
+            return;
+        }
+        self.cfg.notifications.muted = muted;
+        let from_app: Vec<u32> = self.history.iter().filter(|n| crate::notifications::mute_key(n) == Some(app)).map(|n| n.id).collect();
+        self.history.retain(|n| !from_app.contains(&n.id));
+        for id in &from_app {
+            self.notif_images.remove(id);
+        }
+        if let Some(s) = self.stack.as_mut() {
+            s.popups.retain(|p| !from_app.contains(&p.id));
+        }
+        self.stack_refresh(ctx);
+        self.history_changed(ctx);
+    }
+
     fn set_dnd(&mut self, ctx: &mut Ctx<Self>, on: bool) {
         self.cfg.notifications.dnd = on;
         if let Err(e) = config::edit::set(&config::config_path(), &["notifications", "dnd"], on) {
@@ -1124,7 +1202,7 @@ impl ShellApp {
         let Some((_, out)) = o.surfaces.iter().find(|(s, _)| *s == surface) else { return };
         let Some(mon) = self.view.monitors.iter().find(|m| &m.name == out) else { return };
         let Some(((w, h), _)) = ctx.geometry(surface) else { return };
-        let tiles = layout(&self.view, mon, &self.cfg.overview, w as f32, h as f32);
+        let tiles = layout(&self.view, mon, &self.cfg, w as f32, h as f32);
         let res = match hit(&self.view, mon, &tiles, pos) {
             Hit::Window(a) => self.hypr.dispatch(&format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{a}")))),
             Hit::Workspace(id) => self.hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")),
@@ -1322,9 +1400,11 @@ impl ShellApp {
             let h = ch.min(o.max_h).round();
             if width_changed || (h - o.h).abs() >= 1.0 {
                 o.h = h;
-                ctx.set_size(o.surface, o.w.round() as u32, o.h as u32);
+                ctx.set_size(o.surface, o.w.round() as u32, o.surf_h().round() as u32);
+                // The bar paints the popup's background behind its items.
+                ctx.redraw(o.bar);
                 if width_changed && !popup::is_dialog(&o.kind) {
-                    o.x = popup::place_x(o.anchor, o.w, o.out_w);
+                    o.x = popup::place_x(o.anchor, o.w, o.out_w, o.tab.as_ref().map(|_| self.cfg.theme.radius));
                     ctx.set_margin(o.surface, (0, 0, 0, o.x.round() as i32));
                 }
             }
@@ -1348,6 +1428,11 @@ impl ShellApp {
                 o.scroll = (o.scroll + dy as f32 * 40.0).clamp(0.0, o.max_scroll());
             }
             PointerKind::Press(button) => {
+                // Clicking the tab pushes the folder back in.
+                if o.on_tab(ev.pos) {
+                    self.close_popup(ctx);
+                    return;
+                }
                 let Some(hit) = o.hit_at(ev.pos).cloned() else { return };
                 let frac = hit.slider.then(|| ((ev.pos.x - hit.rect.x) / hit.rect.w).clamp(0.0, 1.0));
                 let action = match button {
@@ -1368,7 +1453,9 @@ impl ShellApp {
     /// Writes a settings value and applies it at once (the file watcher would, a bit later).
     fn pref_write(&mut self, ctx: &mut Ctx<Self>, key: &'static str, val: config::edit::Val) -> bool {
         let keys: Vec<&str> = key.split('.').collect();
-        let res = config::edit::set(&config::config_path(), &keys, val);
+        // Picking a theme drops the colour overrides, or it would seem to do nothing.
+        let clear = if key == "theme.name" { config::theme::COLOR_KEYS } else { &[] };
+        let res = config::edit::set_and_clear(&config::config_path(), &keys, val, clear);
         let ok = res.is_ok();
         if let Some(o) = self.popup.as_mut() {
             o.st.error = res.err().map(|e| e.to_string());
@@ -1378,6 +1465,21 @@ impl ShellApp {
         }
         self.refresh_popup(ctx);
         ok
+    }
+
+    /// `msg theme <name>`: writes `theme.name` (dropping colour overrides) and applies it.
+    fn set_theme(&mut self, ctx: &mut Ctx<Self>, name: &str) -> String {
+        if let Err(e) = config::theme::resolve(name) {
+            return format!("error: {e}");
+        }
+        let res = config::edit::set_and_clear(&config::config_path(), &["theme", "name"], name, config::theme::COLOR_KEYS);
+        match res {
+            Ok(()) => {
+                self.reload(ctx);
+                "ok".into()
+            }
+            Err(e) => format!("error: {e}"),
+        }
     }
 
     /// Saves the settings field being edited; false (and still editing) if invalid.
@@ -1791,6 +1893,12 @@ impl ShellApp {
                 }
                 Ok(())
             }
+            PAction::Tlp(cmd) => {
+                if let Some(s) = svc {
+                    s.tlp(*cmd);
+                }
+                Ok(())
+            }
             PAction::Reveal => {
                 if let Some(o) = self.popup.as_mut()
                     && !o.st.expanded.remove("reveal")
@@ -1829,6 +1937,10 @@ impl ShellApp {
                 self.notif_clear(ctx);
                 Ok(())
             }
+            PAction::NotifMute(app) => {
+                self.notif_mute(ctx, app);
+                Ok(())
+            }
             PAction::Dnd => {
                 self.set_dnd(ctx, !self.cfg.notifications.dnd);
                 Ok(())
@@ -1837,6 +1949,9 @@ impl ShellApp {
                 if let Some(o) = self.popup.as_mut() {
                     o.st.tab = *i;
                     o.st.error = None;
+                    if *i == popup::prefs::THEMES_TAB {
+                        o.st.themes = config::theme::list();
+                    }
                     o.scroll = 0.0;
                 }
                 self.refresh_popup(ctx);
@@ -2039,12 +2154,15 @@ impl App for ShellApp {
             return;
         }
         if let Some(o) = self.popup.as_ref().filter(|o| o.surface == id) {
-            popup::paint(o, &self.cfg, text, canvas);
+            let px = ((self.cfg.bar.item_height as f32 - 8.0) * canvas.scale()).round() as u32;
+            let logo = self.bars.iter_mut().find(|b| b.surface == o.bar).and_then(|b| b.logo(px));
+            let m = model!(self, None);
+            popup::paint(o, &m, logo, text, canvas);
             return;
         }
-        if let Some(tip) = self.tooltip.as_ref().filter(|t| t.surface == Some(id)).map(|t| t.tip) {
+        if let Some(tip) = self.tooltip.as_ref().filter(|t| t.surface == Some(id)).map(|t| t.tip.clone()) {
             let m = model!(self, None);
-            crate::tooltip::paint(tip, &m, text, canvas);
+            crate::tooltip::paint(&tip, &m, text, canvas);
             return;
         }
         if let Some(o) = self.popup.as_ref().filter(|o| o.shield == id) {
@@ -2053,7 +2171,7 @@ impl App for ShellApp {
             }
             return;
         }
-        let join = self.popup.as_ref().map(|o| (o.bar, o.join(anim)));
+        let join = self.popup.as_ref().and_then(|o| Some((o.bar, o.join(anim)?)));
         if let Some(b) = self.bars.iter_mut().find(|b| b.surface == id) {
             let model = model!(self, join);
             bar::paint(b, &model, text, canvas);
@@ -2139,7 +2257,14 @@ impl App for ShellApp {
         }
         let tip = match ev.kind {
             PointerKind::Press(_) => None,
-            _ => hovered.and_then(|i| b.hits[i].tooltip.map(|t| (t, b.hits[i].pill))),
+            _ => hovered.and_then(|i| {
+                let h = &b.hits[i];
+                // Tray icons share a pill; anchor each icon's tip on the icon itself.
+                h.tooltip.clone().map(|t| {
+                    let a = if matches!(t, bar::Tip::Tray(_)) { h.rect } else { h.pill };
+                    (t, a)
+                })
+            }),
         };
         let bar_surface = b.surface;
         self.hover_tooltip(ctx, bar_surface, tip);
@@ -2188,5 +2313,18 @@ impl App for ShellApp {
             self.destroy_popup(ctx);
         }
         self.bars.retain(|b| b.surface != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_flash() {
+        let lua = focus_flash_lua("0xab", config::Color::rgba(0x12, 0x34, 0x56, 0x80));
+        assert!(lua.contains("no_warps = true } }) hl.dispatch(hl.dsp.focus({ window = \"address:0xab\" }))"));
+        assert!(lua.contains("value = \"rgba(123456ff)\""));
+        assert!(lua.contains("value = \"unset\" })) end, { timeout = 400, type = \"oneshot\" })"));
     }
 }

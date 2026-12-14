@@ -1,7 +1,7 @@
 use crate::geom::Rect;
 use crate::text::{TextEngine, TextLayout};
 use config::Color;
-use tiny_skia::{FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, PixmapPaint, SpreadMode, Transform};
+use tiny_skia::{FillRule, FilterQuality, Mask, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, PixmapPaint, SpreadMode, Transform};
 
 /// Per-corner radii: top-left, top-right, bottom-right, bottom-left.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -19,6 +19,8 @@ pub struct Canvas<'a> {
     scale: f32,
     /// Logical translation applied to everything drawn.
     off: (f32, f32),
+    /// Optional clip: logical rect (offset already applied) and its mask.
+    clip: Option<(Rect, Mask)>,
 }
 
 fn paint(c: Color) -> Paint<'static> {
@@ -30,7 +32,7 @@ fn paint(c: Color) -> Paint<'static> {
 
 impl<'a> Canvas<'a> {
     pub fn new(pm: PixmapMut<'a>, scale: f32) -> Self {
-        Self { pm, scale, off: (0.0, 0.0) }
+        Self { pm, scale, off: (0.0, 0.0), clip: None }
     }
 
     pub fn scale(&self) -> f32 {
@@ -42,6 +44,18 @@ impl<'a> Canvas<'a> {
         self.off = (dx, dy);
     }
 
+    /// Clips subsequent drawing to `r` (logical, under the current offset); `None` clears it.
+    pub fn set_clip(&mut self, r: Option<Rect>) {
+        self.clip = r.and_then(|r| {
+            let r = Rect::new(r.x + self.off.0, r.y + self.off.1, r.w, r.h);
+            let mut m = Mask::new(self.pm.width(), self.pm.height())?;
+            let s = self.scale;
+            let path = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(r.x * s, r.y * s, r.w * s, r.h * s)?);
+            m.fill_path(&path, FillRule::Winding, false, Transform::identity());
+            Some((r, m))
+        });
+    }
+
     fn t(&self) -> Transform {
         let s = self.scale;
         Transform::from_row(s, 0.0, 0.0, s, self.off.0 * s, self.off.1 * s)
@@ -50,34 +64,47 @@ impl<'a> Canvas<'a> {
     /// Concave fillet: the `r`×`r` square at `(x, y)` minus the quarter disc centred on its
     /// `corner` (0 = top-left, 1 = top-right, 2 = bottom-right, 3 = bottom-left).
     pub fn fill_fillet(&mut self, x: f32, y: f32, r: f32, corner: u8, c: Color) {
-        if r <= 0.0 {
-            return;
-        }
-        const K: f32 = 0.552_284_8;
-        // Unit shape with the centre at bottom-left (0, 1), then mirrored into place.
-        let (fx, fy) = match corner {
-            0 => (false, true),
-            1 => (true, true),
-            2 => (true, false),
-            _ => (false, false),
-        };
-        let m = |ux: f32, uy: f32| {
-            let ux = if fx { 1.0 - ux } else { ux };
-            let uy = if fy { 1.0 - uy } else { uy };
-            (x + ux * r, y + uy * r)
-        };
         let mut pb = PathBuilder::new();
-        let (a, b) = m(0.0, 0.0);
-        pb.move_to(a, b);
-        let (a, b) = m(1.0, 0.0);
-        pb.line_to(a, b);
-        let (a, b) = m(1.0, 1.0);
-        pb.line_to(a, b);
-        let (p1, p2, p3) = (m(1.0, 1.0 - K), m(K, 0.0), m(0.0, 0.0));
-        pb.cubic_to(p1.0, p1.1, p2.0, p2.1, p3.0, p3.1);
-        pb.close();
+        push_fillet(&mut pb, x, y, r, corner);
         if let Some(path) = pb.finish() {
-            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), None);
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), self.clip.as_ref().map(|(_, m)| m));
+        }
+    }
+
+    /// A rounded `body` wearing a `tab` on its top (`tab_above`) or bottom edge, as one shape:
+    /// the tab's outer corners are rounded and concave `feet` blend it into the body. One path,
+    /// so translucent colours don't double up where the parts meet.
+    /// `far` rounds the body corners on the side away from the tab.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_tabbed(&mut self, body: Rect, tab: Rect, radius: f32, feet: f32, tab_above: bool, far: f32, c: Color) {
+        let mut pb = PathBuilder::new();
+        // Near a body side the tab leaves less room: shrink that body corner and foot.
+        let room_l = (tab.x - body.x).max(0.0);
+        let room_r = (body.right() - tab.right()).max(0.0);
+        let (cl, cr) = (radius.min(room_l), radius.min(room_r));
+        let (fl, fr) = (feet.min(room_l - cl).max(0.0), feet.min(room_r - cr).max(0.0));
+        let k = if tab_above { Corners(cl, cr, far, far) } else { Corners(far, far, cr, cl) };
+        if let Some(p) = rrect_path(body, k) {
+            pb.push_path(&p);
+        }
+        // The tab overlaps the body by 1 px so no seam shows.
+        let (tr, tk) = if tab_above {
+            (Rect::new(tab.x, tab.y, tab.w, tab.h + 1.0), Corners(radius, radius, 0.0, 0.0))
+        } else {
+            (Rect::new(tab.x, tab.y - 1.0, tab.w, tab.h + 1.0), Corners(0.0, 0.0, radius, radius))
+        };
+        if let Some(p) = rrect_path(tr, tk) {
+            pb.push_path(&p);
+        }
+        if tab_above {
+            push_fillet(&mut pb, tab.x - fl, body.y - fl, fl, 0);
+            push_fillet(&mut pb, tab.right(), body.y - fr, fr, 1);
+        } else {
+            push_fillet(&mut pb, tab.x - fl, body.bottom(), fl, 3);
+            push_fillet(&mut pb, tab.right(), body.bottom(), fr, 2);
+        }
+        if let Some(path) = pb.finish() {
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), self.clip.as_ref().map(|(_, m)| m));
         }
     }
 
@@ -98,7 +125,7 @@ impl<'a> Canvas<'a> {
 
     pub fn fill_rrect(&mut self, r: Rect, k: Corners, c: Color) {
         if let Some(path) = rrect_path(r, k) {
-            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), None);
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), self.clip.as_ref().map(|(_, m)| m));
         }
     }
 
@@ -109,7 +136,7 @@ impl<'a> Canvas<'a> {
     /// `fill_rrect` with `t` (logical) applied before the canvas offset/scale.
     pub fn fill_rrect_transformed(&mut self, r: Rect, k: Corners, c: Color, t: Transform) {
         if let Some(path) = rrect_path(r, k) {
-            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t().pre_concat(t), None);
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t().pre_concat(t), self.clip.as_ref().map(|(_, m)| m));
         }
     }
 
@@ -117,7 +144,7 @@ impl<'a> Canvas<'a> {
     pub fn stroke_rrect_transformed(&mut self, r: Rect, k: Corners, width: f32, c: Color, t: Transform) {
         if let Some(path) = rrect_path(r.inset(width / 2.0, width / 2.0), k) {
             let stroke = tiny_skia::Stroke { width, ..Default::default() };
-            self.pm.stroke_path(&path, &paint(c), &stroke, self.t().pre_concat(t), None);
+            self.pm.stroke_path(&path, &paint(c), &stroke, self.t().pre_concat(t), self.clip.as_ref().map(|(_, m)| m));
         }
     }
 
@@ -135,7 +162,22 @@ impl<'a> Canvas<'a> {
         pb.line_to(r.right(), r.bottom());
         pb.close();
         if let Some(path) = pb.finish() {
-            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), None);
+            self.pm.fill_path(&path, &paint(c), FillRule::Winding, self.t(), self.clip.as_ref().map(|(_, m)| m));
+        }
+    }
+
+    /// Bar chart: one bar per value (0..1), evenly spaced across `r`.
+    pub fn fill_bars(&mut self, r: Rect, values: &[f32], c: Color) {
+        if values.is_empty() {
+            return;
+        }
+        let slot = r.w / values.len() as f32;
+        let gap = (slot * 0.3).min(1.0);
+        for (i, v) in values.iter().enumerate() {
+            let h = v.clamp(0.0, 1.0) * r.h;
+            if h > 0.0 {
+                self.fill_rect(Rect::new(r.x + i as f32 * slot, r.bottom() - h, slot - gap, h), c);
+            }
         }
     }
 
@@ -144,7 +186,7 @@ impl<'a> Canvas<'a> {
         let (sx, sy) = (r.w * self.scale / pm.width() as f32, r.h * self.scale / pm.height() as f32);
         let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
         let t = Transform::from_row(sx, 0.0, 0.0, sy, (r.x + self.off.0) * self.scale, (r.y + self.off.1) * self.scale);
-        self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, t, None);
+        self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, t, self.clip.as_ref().map(|(_, m)| m));
     }
 
     /// Draws `pm` scaled into `r`, clipped to corners of `radius`, at `opacity` (bilinear).
@@ -165,7 +207,7 @@ impl<'a> Canvas<'a> {
             anti_alias: true,
             ..Default::default()
         };
-        self.pm.fill_path(&path, &paint, FillRule::Winding, self.t().pre_concat(t), None);
+        self.pm.fill_path(&path, &paint, FillRule::Winding, self.t().pre_concat(t), self.clip.as_ref().map(|(_, m)| m));
     }
 
     /// Draws a laid-out text block with its top-left at (`x`, `y`).
@@ -177,7 +219,11 @@ impl<'a> Canvas<'a> {
     /// Like `text`, but only pixels inside the logical rect `clip` are drawn.
     pub fn text_clipped(&mut self, engine: &mut TextEngine, layout: &TextLayout, x: f32, y: f32, c: Color, clip: Rect) {
         let (x, y) = (x + self.off.0, y + self.off.1);
-        let clip = Rect::new(clip.x + self.off.0, clip.y + self.off.1, clip.w, clip.h);
+        let mut clip = Rect::new(clip.x + self.off.0, clip.y + self.off.1, clip.w, clip.h);
+        if let Some((c, _)) = &self.clip {
+            let (x0, y0) = (clip.x.max(c.x), clip.y.max(c.y));
+            clip = Rect::new(x0, y0, (clip.right().min(c.right()) - x0).max(0.0), (clip.bottom().min(c.bottom()) - y0).max(0.0));
+        }
         let (w, h) = (self.pm.width() as i32, self.pm.height() as i32);
         let s = self.scale;
         let (cx0, cy0) = ((clip.x * s).floor() as i32, (clip.y * s).floor() as i32);
@@ -208,6 +254,35 @@ fn blend(dst: &mut [u8], r: u8, g: u8, b: u8, a: u8) {
     dst[1] = mix(g, dst[1]);
     dst[2] = mix(b, dst[2]);
     dst[3] = (a32 + (dst[3] as u32 * inv + 127) / 255) as u8;
+}
+
+/// Appends a concave fillet (see [`Canvas::fill_fillet`]) as a closed subpath.
+fn push_fillet(pb: &mut PathBuilder, x: f32, y: f32, r: f32, corner: u8) {
+    if r <= 0.0 {
+        return;
+    }
+    const K: f32 = 0.552_284_8;
+    // Unit shape with the centre at bottom-left (0, 1), then mirrored into place.
+    let (fx, fy) = match corner {
+        0 => (false, true),
+        1 => (true, true),
+        2 => (true, false),
+        _ => (false, false),
+    };
+    let m = |ux: f32, uy: f32| {
+        let ux = if fx { 1.0 - ux } else { ux };
+        let uy = if fy { 1.0 - uy } else { uy };
+        (x + ux * r, y + uy * r)
+    };
+    let (a, b) = m(0.0, 0.0);
+    pb.move_to(a, b);
+    let (a, b) = m(1.0, 0.0);
+    pb.line_to(a, b);
+    let (a, b) = m(1.0, 1.0);
+    pb.line_to(a, b);
+    let (p1, p2, p3) = (m(1.0, 1.0 - K), m(K, 0.0), m(0.0, 0.0));
+    pb.cubic_to(p1.0, p1.1, p2.0, p2.1, p3.0, p3.1);
+    pb.close();
 }
 
 fn rrect_path(r: Rect, k: Corners) -> Option<tiny_skia::Path> {
